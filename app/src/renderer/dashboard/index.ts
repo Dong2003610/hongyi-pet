@@ -1,5 +1,5 @@
 import spec from '../../../pet-spec.json';
-import type { ChatMessage, PetSpec, PetStats, Settings, InteractionSpec, Reminder, ReminderRepeat } from '../../shared/contracts';
+import type { AiProviderId, ChatMessage, ChatStreamEvent, CustomSkinInfo, PetSpec, PetStats, Settings, Reminder, ReminderRepeat, UserMemoryItem } from '../../shared/contracts';
 import './index.css';
 import { setupUpdates } from './updates';
 import { setupTaskList } from './task-list';
@@ -27,11 +27,28 @@ const moodEl = document.getElementById('mood') as HTMLDivElement;
 const todayInteractionsEl = document.getElementById('today-interactions') as HTMLDivElement;
 const companionMinutesEl = document.getElementById('companion-minutes') as HTMLDivElement;
 const interactionsList = document.getElementById('interactions-list') as HTMLDivElement;
+const PROVIDER_PRESETS: Record<Exclude<AiProviderId, 'custom'>, { baseUrl: string; model: string }> = {
+  zhipu: { baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-flash' },
+  deepseek: { baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' },
+  volcengine: { baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', model: 'doubao-seed-1-6-flash-250828' },
+  siliconflow: { baseUrl: 'https://api.siliconflow.cn/v1', model: 'Qwen/Qwen2.5-7B-Instruct' },
+  openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+};
+
 const toggleAlwaysOnTop = document.getElementById('toggle-always-on-top') as HTMLDivElement;
+const toggleSmartClickThrough = document.getElementById('toggle-smart-click-through') as HTMLDivElement;
 const toggleClickThrough = document.getElementById('toggle-click-through') as HTMLDivElement;
 const toggleOpenAtLogin = document.getElementById('toggle-open-at-login') as HTMLDivElement;
 const toggleSound = document.getElementById('toggle-sound') as HTMLDivElement;
 const toggleSedentary = document.getElementById('toggle-sedentary') as HTMLDivElement;
+const toggleWater = document.getElementById('toggle-water') as HTMLDivElement | null;
+const toggleGreeting = document.getElementById('toggle-greeting') as HTMLDivElement | null;
+const toggleQuickActions = document.getElementById('toggle-quick-actions') as HTMLDivElement | null;
+const toggleGlobalHotkeys = document.getElementById('toggle-global-hotkeys') as HTMLDivElement | null;
+const skinImportImageBtn = document.getElementById('skin-import-image') as HTMLButtonElement | null;
+const skinImportFolderBtn = document.getElementById('skin-import-folder') as HTMLButtonElement | null;
+const skinClearBtn = document.getElementById('skin-clear') as HTMLButtonElement | null;
+const customSkinStatusEl = document.getElementById('custom-skin-status') as HTMLParagraphElement | null;
 const sizeSelector = document.getElementById('size-selector') as HTMLDivElement;
 const chatMessages = document.getElementById('chat-messages') as HTMLDivElement;
 const chatInput = document.getElementById('chat-input') as HTMLInputElement;
@@ -50,9 +67,22 @@ const pomodoroBreakInput = document.getElementById('pomodoro-break-min') as HTML
 const aiHintEl = document.getElementById('ai-hint') as HTMLSpanElement;
 const chatClearBtn = document.getElementById('chat-clear') as HTMLButtonElement;
 const openPocketBtn = document.getElementById('open-pocket-btn') as HTMLButtonElement;
+const memoryInput = document.getElementById('memory-input') as HTMLInputElement | null;
+const memoryAddBtn = document.getElementById('memory-add-btn') as HTMLButtonElement | null;
+const memoryListEl = document.getElementById('memory-list') as HTMLDivElement | null;
 const taskListPanel = setupTaskList();
 let historyEpoch = 0;
 let chatVersion = 0;
+let activeStreamRequestId: string | null = null;
+type StreamNode = { div: HTMLDivElement; content: HTMLParagraphElement };
+let activeStreamNode: StreamNode | null = null;
+
+function clearActiveStreamNode(): void {
+  if (activeStreamNode) {
+    activeStreamNode.div.remove();
+    activeStreamNode = null;
+  }
+}
 
 function setChatBusy(value: boolean): void {
   chatSendBtn.disabled = chatClearBtn.disabled = value;
@@ -71,13 +101,23 @@ document.getElementById('panel-tasks')!.append(reminderDetails); oldReminderPane
 document.querySelector('.header-tools')?.prepend(document.getElementById('task-account-button')!);
 
 let currentSettings: Settings | null = null;
+let customSkinInfo: CustomSkinInfo = { hasCustom: false, frameCount: 0 };
+let defaultAvatarUrl = '';
 let pomodoroEndsAt = 0;
 let pomodoroInterval: ReturnType<typeof setInterval> | undefined;
 
-// ── Avatar ──
+// ── Avatar (recursively collect pet assets per asset-link contract) ──
+const petAssets = new Map<string, string>();
 try {
-  const avatarUrl = require('../../assets/pet/core-ip/core-ip.png');
-  petAvatarImg.src = avatarUrl;
+  const assetContext = require.context('../../assets/pet', true, /\.png$/i);
+  for (const key of assetContext.keys()) {
+    petAssets.set(key.replace(/^\.\//, ''), assetContext(key));
+  }
+  const avatarUrl = petAssets.get(petSpec.character.coreAsset);
+  if (avatarUrl) {
+    defaultAvatarUrl = avatarUrl;
+    petAvatarImg.src = avatarUrl;
+  } else petAvatarImg.style.display = 'none';
 } catch { petAvatarImg.style.display = 'none'; }
 
 // ── Display name ──
@@ -193,16 +233,55 @@ async function sendChat(): Promise<void> {
   chatInput.value = '';
   appendChat('me', text);
   setChatBusy(true);
+  const reqId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  activeStreamRequestId = reqId;
+  activeStreamNode = null;
   try {
     if (!window.petAPI) throw new Error('聊天服务暂不可用');
-    if (window.petAPI?.chat.turn) { const reply = await window.petAPI.chat.turn(text); appendChat('pet', reply.content, reply); }
-    else { const reply = await window.petAPI?.chat.send(text); if (reply) appendChat('pet', reply); }
+    if (window.petAPI?.chat.turn) {
+      const reply = await window.petAPI.chat.turn(text, reqId);
+      clearActiveStreamNode();
+      appendChat('pet', reply.content, reply);
+    } else {
+      const reply = await window.petAPI?.chat.send(text);
+      if (reply) appendChat('pet', reply);
+    }
   } catch {
+    clearActiveStreamNode();
     appendChat('pet', '回复未能返回。涉及任务操作时，请先查询当前状态，避免重复新增。');
     if (!chatInput.value) chatInput.value = text;
   }
-  finally { setChatBusy(false); }
+  finally {
+    activeStreamRequestId = null;
+    activeStreamNode = null;
+    setChatBusy(false);
+  }
 }
+
+window.petAPI?.events.onChatStream?.((event: ChatStreamEvent) => {
+  if (!activeStreamRequestId || event.requestId !== activeStreamRequestId) return;
+  if (event.phase === 'start' && !activeStreamNode) {
+    const div = document.createElement('div');
+    div.className = 'chat-msg from-pet';
+    const roleSpan = document.createElement('span');
+    roleSpan.className = 'role';
+    roleSpan.textContent = '💬';
+    const content = document.createElement('p');
+    content.className = 'chat-content';
+    content.textContent = '…';
+    div.append(roleSpan, content);
+    chatMessages.appendChild(div);
+    chatMessages.scrollTop = chatMessages.scrollHeight;
+    activeStreamNode = { div, content };
+  } else if (event.phase === 'delta' && event.delta && activeStreamNode) {
+    if (activeStreamNode.content.textContent === '…') activeStreamNode.content.textContent = '';
+    activeStreamNode.content.textContent = (activeStreamNode.content.textContent ?? '') + event.delta;
+    chatMessages.scrollTop = chatMessages.scrollHeight;
+  } else if (event.phase === 'done' && event.fullText !== undefined && activeStreamNode) {
+    activeStreamNode.content.textContent = event.fullText;
+    chatMessages.scrollTop = chatMessages.scrollHeight;
+  }
+});
 chatSendBtn.addEventListener('click', () => void sendChat());
 chatInput.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); void sendChat(); } });
 document.addEventListener('click', (event) => {
@@ -371,16 +450,88 @@ async function loadReminders(): Promise<void> {
 window.petAPI?.events.onRemindersUpdated(() => void loadReminders());
 window.petAPI?.events.onTaskListUpdated(() => void loadReminders());
 
+// ── Custom Character Swap ──
+async function syncAvatarImage(): Promise<void> {
+  if (currentSettings?.skinId === 'custom' && customSkinInfo.hasCustom) {
+    const assets = await window.petAPI?.skins?.assets().catch(() => undefined);
+    if (assets?.hasCustom && assets.fallbackDataUrl) {
+      petAvatarImg.src = assets.fallbackDataUrl;
+      petAvatarImg.style.display = '';
+      return;
+    }
+  }
+  if (defaultAvatarUrl) {
+    petAvatarImg.src = defaultAvatarUrl;
+    petAvatarImg.style.display = '';
+  }
+}
+
+function updateCustomSkinStatus(info: CustomSkinInfo): void {
+  customSkinInfo = info;
+  if (skinClearBtn) skinClearBtn.hidden = !info.hasCustom;
+  if (customSkinStatusEl) {
+    if (!info.hasCustom) {
+      customSkinStatusEl.textContent = '支持导入单张透明 PNG/WebP 或包含 idle-01、happy-01 等动作图的文件夹';
+    } else {
+      customSkinStatusEl.textContent = info.mode === 'pack'
+        ? `当前自定义动作包：${info.label ?? '已导入'}（已匹配 ${info.frameCount} 帧动作）`
+        : `当前自定义单图：${info.label ?? '已导入'}`;
+    }
+  }
+  void syncAvatarImage();
+}
+
+skinImportImageBtn?.addEventListener('click', async () => {
+  if (!window.petAPI?.skins) return;
+  skinImportImageBtn.disabled = true;
+  try {
+    const info = await window.petAPI.skins.importImage();
+    updateCustomSkinStatus(info);
+    await loadSettings();
+  } catch (error) {
+    if (customSkinStatusEl) customSkinStatusEl.textContent = error instanceof Error ? error.message : '导入失败，请换一张 PNG/WebP 图片重试。';
+  } finally {
+    skinImportImageBtn.disabled = false;
+  }
+});
+
+skinImportFolderBtn?.addEventListener('click', async () => {
+  if (!window.petAPI?.skins) return;
+  skinImportFolderBtn.disabled = true;
+  try {
+    const info = await window.petAPI.skins.importFolder();
+    updateCustomSkinStatus(info);
+    await loadSettings();
+  } catch (error) {
+    if (customSkinStatusEl) customSkinStatusEl.textContent = error instanceof Error ? error.message : '未匹配到有效动作图，请检查文件名。';
+  } finally {
+    skinImportFolderBtn.disabled = false;
+  }
+});
+
+skinClearBtn?.addEventListener('click', async () => {
+  if (!window.petAPI?.skins) return;
+  const info = await window.petAPI.skins.clear();
+  updateCustomSkinStatus(info);
+  await loadSettings();
+});
+
+window.petAPI?.events.onSkinUpdated?.(updateCustomSkinStatus);
+
 // ── Settings ──
-async function loadSettings(): Promise<void> {
-  const s = await window.petAPI?.settings.get();
-  if (!s) return;
+function applySettingsToUi(s: Settings): void {
   currentSettings = s;
+  void syncAvatarImage();
   setToggle(toggleAlwaysOnTop, s.alwaysOnTop);
+  if (toggleSmartClickThrough) setToggle(toggleSmartClickThrough, s.smartClickThrough !== false);
   setToggle(toggleClickThrough, s.clickThrough);
   setToggle(toggleOpenAtLogin, s.openAtLogin);
   setToggle(toggleSound, s.soundEnabled);
   setToggle(toggleSedentary, s.sedentaryReminder);
+  if (toggleWater) setToggle(toggleWater, s.waterReminder !== false);
+  if (toggleGreeting) setToggle(toggleGreeting, s.greetingEnabled !== false);
+  if (toggleQuickActions) setToggle(toggleQuickActions, s.quickActions !== false);
+  if (toggleGlobalHotkeys) setToggle(toggleGlobalHotkeys, s.globalHotkeys !== false);
   pomodoroWorkInput.value = String(s.pomodoroWorkMin ?? 25);
   pomodoroBreakInput.value = String(s.pomodoroBreakMin ?? 5);
   const sizeBtns = sizeSelector.querySelectorAll('.size-btn');
@@ -390,26 +541,40 @@ async function loadSettings(): Promise<void> {
   });
 }
 
+async function loadSettings(): Promise<void> {
+  const s = await window.petAPI?.settings.get();
+  if (s) applySettingsToUi(s);
+}
+window.petAPI?.events.onSettingsUpdated?.(applySettingsToUi);
+
 function setToggle(el: HTMLDivElement, active: boolean): void {
   el.classList.toggle('active', active);
 }
 
-async function toggleSetting(key: keyof Settings, el: HTMLDivElement): Promise<void> {
+async function toggleSetting(key: keyof Settings, el: HTMLDivElement, fallback = false): Promise<void> {
   if (!currentSettings) return;
   const current = currentSettings[key];
-  const newVal = typeof current === 'boolean' ? !current : current;
+  const newVal = typeof current === 'boolean' ? !current : !fallback;
   try {
-    await window.petAPI?.settings.update({ [key]: newVal } as Partial<Settings>);
-    (currentSettings as unknown as Record<string, unknown>)[key] = newVal;
-    setToggle(el, Boolean(newVal));
+    const updated = await window.petAPI?.settings.update({ [key]: newVal } as Partial<Settings>);
+    if (updated) applySettingsToUi(updated);
+    else {
+      (currentSettings as unknown as Record<string, unknown>)[key] = newVal;
+      setToggle(el, Boolean(newVal));
+    }
   } catch {}
 }
 
 toggleAlwaysOnTop.addEventListener('click', () => void toggleSetting('alwaysOnTop', toggleAlwaysOnTop));
+toggleSmartClickThrough?.addEventListener('click', () => void toggleSetting('smartClickThrough', toggleSmartClickThrough, true));
 toggleClickThrough.addEventListener('click', () => void toggleSetting('clickThrough', toggleClickThrough));
 toggleOpenAtLogin.addEventListener('click', () => void toggleSetting('openAtLogin', toggleOpenAtLogin));
 toggleSound.addEventListener('click', () => void toggleSetting('soundEnabled', toggleSound));
 toggleSedentary.addEventListener('click', () => void toggleSetting('sedentaryReminder', toggleSedentary));
+toggleWater?.addEventListener('click', () => void toggleSetting('waterReminder', toggleWater, true));
+toggleGreeting?.addEventListener('click', () => void toggleSetting('greetingEnabled', toggleGreeting, true));
+toggleQuickActions?.addEventListener('click', () => void toggleSetting('quickActions', toggleQuickActions, true));
+toggleGlobalHotkeys?.addEventListener('click', () => void toggleSetting('globalHotkeys', toggleGlobalHotkeys, true));
 
 sizeSelector.addEventListener('click', async (e) => {
   const target = e.target as HTMLElement;
@@ -430,19 +595,43 @@ openPocketBtn.addEventListener('click', async () => { await window.petAPI?.files
 // ── Close ──
 closeBtn.addEventListener('click', async () => { await window.petAPI?.window.hideDashboard(); });
 
-// ── Drag ──
+// ── Drag (pointer capture prevents sticking outside window) ──
 let dragging = false;
-document.addEventListener('mousedown', (e) => {
-  if ((e.target as HTMLElement).closest('button, input, textarea, select, a')) return;
+let dragPointerId: number | undefined;
+let dragUpdatePending = false;
+document.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || dragPointerId !== undefined) return;
+  if ((e.target as HTMLElement).closest('button, input, textarea, select, a, #pet-name')) return;
   const dragArea = document.getElementById('drag-area');
   if (!dragArea) return;
   const rect = dragArea.getBoundingClientRect();
   if (e.clientY >= rect.top && e.clientY <= rect.bottom && e.clientX >= rect.left && e.clientX <= rect.right) {
-    if (e.button === 0) { dragging = true; e.preventDefault(); window.petAPI?.window.beginDrag(); }
+    dragging = true;
+    dragPointerId = e.pointerId;
+    document.documentElement.setPointerCapture(e.pointerId);
+    e.preventDefault();
+    void window.petAPI?.window.beginDrag();
   }
 });
-document.addEventListener('mousemove', () => { if (dragging) window.petAPI?.window.updateDrag(); });
-document.addEventListener('mouseup', () => { if (dragging) { dragging = false; window.petAPI?.window.endDrag(); } });
+document.addEventListener('pointermove', (e) => {
+  if (!dragging || e.pointerId !== dragPointerId || dragUpdatePending) return;
+  dragUpdatePending = true;
+  requestAnimationFrame(() => {
+    void window.petAPI?.window.updateDrag().finally(() => { dragUpdatePending = false; });
+  });
+});
+function finishDashboardDrag(e: PointerEvent): void {
+  if (!dragging || e.pointerId !== dragPointerId) return;
+  if (document.documentElement.hasPointerCapture(e.pointerId)) {
+    document.documentElement.releasePointerCapture(e.pointerId);
+  }
+  dragging = false;
+  dragPointerId = undefined;
+  dragUpdatePending = false;
+  void window.petAPI?.window.endDrag();
+}
+document.addEventListener('pointerup', finishDashboardDrag);
+document.addEventListener('pointercancel', finishDashboardDrag);
 
 // ── Tabs ──
 const tabBtns = document.querySelectorAll<HTMLButtonElement>('.tab-btn');
@@ -478,17 +667,51 @@ async function loadAiConfiguration(): Promise<void> {
   if (!window.petAPI?.ai.configuration) return;
   try {
     const config = await window.petAPI.ai.configuration();
+    const providerEl = document.getElementById('ai-provider') as HTMLSelectElement | null;
+    const personaEl = document.getElementById('ai-persona') as HTMLInputElement | null;
+    const keyEl = document.getElementById('ai-api-key') as HTMLInputElement;
+    const encBadge = document.getElementById('ai-enc-badge');
+    if (providerEl && config.provider) providerEl.value = config.provider;
     (document.getElementById('ai-base-url') as HTMLInputElement).value = config.baseUrl;
     (document.getElementById('ai-model') as HTMLInputElement).value = config.model;
     (document.getElementById('ai-city') as HTMLInputElement).value = config.city;
-    (document.getElementById('ai-api-key') as HTMLInputElement).value = '';
+    if (personaEl) personaEl.value = config.persona ?? '';
+    keyEl.value = '';
+    keyEl.placeholder = config.hasApiKey && config.apiKeyMasked
+      ? `已加密保存 (${config.apiKeyMasked})，留空沿用`
+      : '已配置时留空沿用';
+    if (encBadge) {
+      encBadge.textContent = config.encryptionAvailable ? '🔒 系统加密存储' : '🔒 本地配置文件';
+    }
   } catch { document.getElementById('ai-config-message')!.textContent = '配置读取失败，请重试。'; }
 }
+document.getElementById('ai-provider')?.addEventListener('change', (e) => {
+  const provider = (e.target as HTMLSelectElement).value as AiProviderId;
+  if (provider !== 'custom') {
+    const preset = PROVIDER_PRESETS[provider];
+    (document.getElementById('ai-base-url') as HTMLInputElement).value = preset.baseUrl;
+    (document.getElementById('ai-model') as HTMLInputElement).value = preset.model;
+  }
+});
 document.getElementById('ai-config-form')!.addEventListener('submit', (event) => {
   event.preventDefault(); const field = (id: string) => document.getElementById(id) as HTMLInputElement;
+  const providerEl = document.getElementById('ai-provider') as HTMLSelectElement | null;
+  const personaEl = document.getElementById('ai-persona') as HTMLInputElement | null;
   const message = document.getElementById('ai-config-message')!;
-  void window.petAPI?.ai.configure({ baseUrl: field('ai-base-url').value.trim(), model: field('ai-model').value.trim(), apiKey: field('ai-api-key').value, city: field('ai-city').value.trim() })
-    .then(() => { field('ai-api-key').value = ''; message.textContent = '已保存，即刻生效。可点击连接测试确认服务可用。'; aiHintEl.textContent = 'AI 已配置'; })
+  void window.petAPI?.ai.configure({
+    baseUrl: field('ai-base-url').value.trim(),
+    model: field('ai-model').value.trim(),
+    apiKey: field('ai-api-key').value,
+    city: field('ai-city').value.trim(),
+    ...(providerEl ? { provider: providerEl.value as AiProviderId } : {}),
+    ...(personaEl ? { persona: personaEl.value.trim() } : {}),
+  })
+    .then(async () => {
+      field('ai-api-key').value = '';
+      message.textContent = '已加密保存，即刻生效。可点击连接测试确认服务可用。';
+      aiHintEl.textContent = 'AI 已配置';
+      await loadAiConfiguration();
+    })
     .catch(() => { message.textContent = '保存失败，请检查服务地址、模型和密钥。'; });
 });
 document.getElementById('ai-test')!.addEventListener('click', async () => {
@@ -499,6 +722,47 @@ document.getElementById('ai-test')!.addEventListener('click', async () => {
   finally { button.disabled = false; }
 });
 
+// ── Memory UI ──
+function renderMemoryList(items: UserMemoryItem[]): void {
+  if (!memoryListEl) return;
+  memoryListEl.replaceChildren();
+  if (!items.length) {
+    const p = document.createElement('p');
+    p.textContent = '还没有记住的事，聊天的过程中我会自动记住，或者在这里手动添加～';
+    p.style.cssText = 'font-size:11px;color:var(--muted);padding:4px 0;';
+    memoryListEl.appendChild(p);
+    return;
+  }
+  for (const item of items) {
+    const row = document.createElement('div');
+    row.className = 'memory-item';
+    const span = document.createElement('span');
+    span.textContent = item.text;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = '忘记';
+    btn.addEventListener('click', async () => {
+      const updated = await window.petAPI?.memory?.remove(item.id);
+      if (updated) renderMemoryList(updated);
+    });
+    row.append(span, btn);
+    memoryListEl.appendChild(row);
+  }
+}
+async function addMemory(): Promise<void> {
+  if (!memoryInput) return;
+  const text = memoryInput.value.trim();
+  if (!text) return;
+  memoryInput.value = '';
+  const items = await window.petAPI?.memory?.add(text);
+  if (items) renderMemoryList(items);
+}
+memoryAddBtn?.addEventListener('click', () => void addMemory());
+memoryInput?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); void addMemory(); }
+});
+window.petAPI?.events.onMemoryUpdated?.(renderMemoryList);
+
 // ── Init ──
 async function init(): Promise<void> {
   setupUpdates(() => activateTab('settings'));
@@ -507,9 +771,14 @@ async function init(): Promise<void> {
   await loadChatHistory();
   await loadDisplayName();
   await loadInteractions();
+  const skinStatus = await window.petAPI?.skins?.status().catch(() => undefined);
+  if (skinStatus) updateCustomSkinStatus(skinStatus);
+  else updateCustomSkinStatus({ hasCustom: false, frameCount: 0 });
   await loadSettings();
   await loadStats();
   await loadReminders();
+  const memories = await window.petAPI?.memory?.list();
+  if (memories) renderMemoryList(memories);
   const aiEnabled = await window.petAPI?.ai.status();
   aiHintEl.textContent = aiEnabled
     ? 'AI 已配置'
@@ -522,3 +791,4 @@ async function init(): Promise<void> {
 
 init();
 window.petAPI?.events.onNews?.((message) => appendChat('pet', message.content, message));
+window.petAPI?.events.onDashboardNav?.((tab) => activateTab(tab));
