@@ -1,23 +1,29 @@
-import { app, BrowserWindow, globalShortcut, ipcMain, Menu, nativeImage, Notification, powerMonitor, screen, shell, Tray, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, screen, shell, Tray, type IpcMainInvokeEvent } from 'electron';
 import { copyFile, lstat, mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import specData from '../pet-spec.json';
-import type { ChatMessage, InteractionResult, PetSpec, PetStats, Reminder, ReminderRepeat, RuntimeFailureReport, RuntimeReadyReport, Settings, StateActivity, TypingStatus } from './shared/contracts';
+import type { ChatMessage, CustomSkinInfo, InteractionResult, PetSpec, PetStats, Reminder, ReminderRepeat, RuntimeFailureReport, RuntimeReadyReport, Settings, StateActivity, TypingStatus } from './shared/contracts';
 import { assertInteractionId, assertReminderInput, assertRuntimeFailureReport, assertRuntimeReadyReport, assertSettingsPatch, assertStringArray } from './shared/contracts';
-import { draggedBounds, type Point, type Rect } from './main/drag';
-import { clampPetBounds, snapPetBounds } from './main/pet-placement';
+import { type Rect } from './main/drag';
+import { clampPetBounds } from './main/pet-placement';
 import { JsonLogger } from './main/logger';
-import { atomicWriteJson, uniqueDestination } from './main/persistence';
+import { atomicWriteJson, readValidatedJson, uniqueDestination } from './main/persistence';
 import { TypingListener } from './main/typing-listener';
-import { localDateKey, nextReminderDelay, nextRepeatDueAt, parseChatHistory, parsePersistedStats, parseReminders, parseSettings, type PersistedStats } from './main/data-validation';
-import { replyToChat } from './main/chat-replies';
-import { chatWithAi, loadAiConfig, type AiChatMessage, type AiConfig } from './main/ai-chat';
+import { localDateKey, parseChatHistory, parsePersistedStats, parseSettings, type PersistedStats } from './main/data-validation';
+import { replyToChatRich } from './main/chat-replies';
+import { chatWithAi, chatWithAiStream, type AiChatMessage, type AiConfig } from './main/ai-chat';
+import { getPublicAiConfiguration, loadRuntimeAiConfig, saveAiConfiguration, type ConfigureAiInput } from './main/ai-config-store';
+import { MemoryStore } from './main/memory-store';
+import { ReminderService } from './main/reminder-service';
+import { SkinStore } from './main/skin-store';
+import { ProactiveCompanion } from './main/proactive-companion';
+import { HotkeyManager } from './main/hotkey-manager';
+import { PetWindowController } from './main/window-controller';
 import { InteractionReplyService } from './main/interaction-replies';
 import { fetchWeatherText } from './main/weather';
 import { buildContextLines } from './main/context-skills';
-import { AI_ACTION_MARKER, aiReminderPromptLines, parseAiReminderAction, stripAiReminderAction } from './main/ai-actions';
-import { readValidatedJson } from './main/persistence';
+import { aiActionPromptLines, parseAiActions, stripAllAiActions } from './main/ai-actions';
 import trayIconPath from './assets/tray/tray-icon.png';
 import taskListPublic from './main/task-list-public.json';
 import { TaskListService, TASK_LIST_WEBSITE } from './main/task-list';
@@ -42,13 +48,13 @@ let dashboardWindow: BrowserWindow | undefined;
 let tray: Tray | undefined;
 let logger: JsonLogger | undefined;
 let settings: Settings;
-let reminders: Reminder[] = [];
 let stats: PersistedStats;
+let reminderService: ReminderService;
+let memoryStore: MemoryStore;
+let skinStore: SkinStore;
 let sessionStartedAt = Date.now();
 let typingStatus: TypingStatus = { enabled: false, reason: 'not-started' };
 let isQuitting = false;
-let dragSession: { bounds: Rect; cursor: Point } | undefined;
-let resizeSession: { bounds: Rect; cursor: Point } | undefined;
 let runtimeRendererReport: RuntimeReadyReport | undefined;
 let aiConfig: AiConfig | undefined;
 let chatHistory: ChatMessage[] = [];
@@ -76,18 +82,54 @@ let runtimeCommitted = false;
 let fatalExitStarted = false;
 let quitPersisting = false;
 const roles = new Map<number, Role>();
-const reminderTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const typingListener = new TypingListener();
+const proactiveCompanion = new ProactiveCompanion();
 let lastInteractionAt = Date.now();
-let presenceMs = 0;
 let lastPresenceTick = Date.now();
-let lastSedentaryAt = 0;
 let activityTimer: ReturnType<typeof setInterval> | undefined;
 let decayTimer: ReturnType<typeof setInterval> | undefined;
-let walkTimer: ReturnType<typeof setTimeout> | undefined;
-let walkTick: ReturnType<typeof setInterval> | undefined;
+let greetingTimer: ReturnType<typeof setTimeout> | undefined;
 let clickThroughResumeTimer: ReturnType<typeof setTimeout> | undefined;
-let lastDueReminder: Reminder | undefined;
+const windowController = new PetWindowController({
+  getPetWindow: () => petWindow,
+  getDashboardWindow: () => dashboardWindow,
+  sendActivity: (activity) => sendActivity(activity),
+  getEdgeSnapStateId: () => stateForTrigger('window:edge-snap')?.id,
+  onPetPositionCommitted: (pos) => {
+    settings.petPosition = pos;
+    void atomicWriteJson(userFile('settings.json'), settings);
+  },
+});
+const hotkeyManager = new HotkeyManager({
+  onTempDisableClickThrough: () => {
+    if (!petWindow || petWindow.isDestroyed()) return;
+    petWindow.setIgnoreMouseEvents(false);
+    sendActivity({ kind: 'notify', stateId: 'peek', durationMs: 1200, feedback: '可以摸我啦～按 Alt+Z' });
+    if (clickThroughResumeTimer) clearTimeout(clickThroughResumeTimer);
+    clickThroughResumeTimer = setTimeout(() => {
+      if (settings.clickThrough && petWindow && !petWindow.isDestroyed()) {
+        petWindow.setIgnoreMouseEvents(true, { forward: true });
+      }
+    }, 8000);
+  },
+  onToggleClickThrough: () => {
+    void saveSettings({ ...settings, clickThrough: !settings.clickThrough }).then(() => {
+      sendActivity({ kind: 'notify', stateId: 'peek', durationMs: 1000, feedback: settings.clickThrough ? '已开启鼠标穿透' : '已关闭鼠标穿透' });
+    });
+  },
+  onTogglePetVisible: () => setPetVisibility(!petWindow?.isVisible()),
+  onToggleQuickChat: () => {
+    if (dashboardWindow?.isVisible() && dashboardMode === 'quick') dashboardWindow.hide();
+    else showDashboard('quick');
+  },
+  onToggleDashboard: () => {
+    if (dashboardWindow?.isVisible() && dashboardMode === 'full') dashboardWindow.hide();
+    else showDashboard('full');
+  },
+  onRegisterFailed: (accelerator) => {
+    void logger?.write('warn', 'global-hotkey-register-failed', { accelerator });
+  },
+});
 const expectedRuntimeAssets = new Set([spec.character.coreAsset, ...spec.states.flatMap((state) => state.frames)]);
 const runtimeReadyFile = path.join(process.cwd(), '.build', 'runtime-ready.json');
 const runtimeFailureFile = path.join(process.cwd(), '.build', 'runtime-failed.json');
@@ -198,6 +240,16 @@ async function commitRuntimeReady(): Promise<void> {
     const token = process.argv.find(arg => arg.startsWith('--pet-update-token='))?.split('=')[1];
     await portableUpdate.confirm(token);
   }
+  if (!e2eMode) {
+    greetingTimer = setTimeout(() => {
+      if (isQuitting || companionBusy() || companionQuiet()) return;
+      const greeting = proactiveCompanion.checkGreeting(settings.greetingEnabled !== false, effectiveDisplayName());
+      if (greeting) {
+        playSound('notify');
+        sendActivity({ kind: 'notify', stateId: greeting.stateId, durationMs: 2000, feedback: greeting.feedback });
+      }
+    }, 4000);
+  }
 }
 
 async function fatalExit(event: string, error: unknown, details: Record<string, unknown> = {}): Promise<void> {
@@ -213,10 +265,10 @@ async function fatalExit(event: string, error: unknown, details: Record<string, 
   app.exit(1);
 }
 
-function assertSender(event: IpcMainInvokeEvent, allowed: Role[]): Role {
+function assertSender<T extends Role>(event: IpcMainInvokeEvent, allowed: T[]): T {
   const role = roles.get(event.sender.id);
-  if (!role || !allowed.includes(role) || event.senderFrame !== event.sender.mainFrame) throw new Error('Unauthorized IPC sender');
-  return role;
+  if (!role || !allowed.includes(role as T) || event.senderFrame !== event.sender.mainFrame) throw new Error('Unauthorized IPC sender');
+  return role as T;
 }
 
 function registerWindow(window: BrowserWindow, role: Role): BrowserWindow {
@@ -283,10 +335,7 @@ function applyPetSettings(): void {
 }
 
 function clampPetToWorkArea(): void {
-  if (!petWindow || petWindow.isDestroyed()) return;
-  const bounds = petWindow.getBounds();
-  const workArea = screen.getDisplayMatching(bounds).workArea;
-  petWindow.setBounds(clampPetBounds(bounds, workArea), false);
+  windowController.clampPetToWorkArea();
 }
 
 function playSound(kind: string): void {
@@ -296,6 +345,12 @@ function playSound(kind: string): void {
 
 function notifyRemindersUpdated(): void {
   if (dashboardWindow && !dashboardWindow.isDestroyed()) dashboardWindow.webContents.send('reminders:updated');
+}
+
+function broadcastSkinUpdated(info: CustomSkinInfo): void {
+  for (const win of [petWindow, reminderWindow, dashboardWindow]) {
+    if (win && !win.isDestroyed()) win.webContents.send('skins:updated', info);
+  }
 }
 
 function applyLoginItem(): void {
@@ -308,73 +363,28 @@ function applyLoginItem(): void {
 }
 
 function registerClickThroughHotkey(): void {
-  globalShortcut.unregisterAll();
-  if (!settings.clickThrough) return;
-  globalShortcut.register('Alt+Z', () => {
-    if (!petWindow || petWindow.isDestroyed()) return;
-    petWindow.setIgnoreMouseEvents(false);
-    sendActivity({ kind: 'notify', stateId: 'peek', durationMs: 1200, feedback: '可以摸我啦～按 Alt+Z' });
-    if (clickThroughResumeTimer) clearTimeout(clickThroughResumeTimer);
-    clickThroughResumeTimer = setTimeout(() => {
-      if (settings.clickThrough && petWindow && !petWindow.isDestroyed()) {
-        petWindow.setIgnoreMouseEvents(true, { forward: true });
-      }
-    }, 8000);
+  hotkeyManager.sync({
+    clickThrough: settings.clickThrough,
+    globalHotkeys: settings.globalHotkeys !== false,
   });
-}
-
-function petWorkArea(): Electron.Rectangle {
-  if (!petWindow || petWindow.isDestroyed()) return screen.getPrimaryDisplay().workArea;
-  return screen.getDisplayMatching(petWindow.getBounds()).workArea;
-}
-
-function stopWalk(): void {
-  const moving = walkTick !== undefined;
-  if (walkTick) clearInterval(walkTick);
-  walkTick = undefined;
-  if (moving) sendActivity({ kind: 'move', stateId: 'idle' });
-}
-
-function walkPet(direction: 1 | -1, durationMs: number): void {
-  if (!petWindow || petWindow.isDestroyed()) return;
-  stopWalk();
-  const stateId = direction < 0 ? 'walk-left' : 'walk-right';
-  sendActivity({ kind: 'move', stateId, durationMs });
-  const step = direction * 4;
-  // 锁定起始 y：Windows 缩放（125%/150%）下反复 getBounds/setBounds 有取整误差，
-  // 不锁定的话 y 会随着每一 tick 漂移，导致桌宠"走着走着往上跑"。
-  const startY = petWindow.getBounds().y;
-  const started = Date.now();
-  walkTick = setInterval(() => {
-    if (!petWindow || petWindow.isDestroyed() || dragSession) {
-      stopWalk();
-      return;
-    }
-    const bounds = petWindow.getBounds();
-    const area = petWorkArea();
-    const next = clampPetBounds({ ...bounds, x: bounds.x + step, y: startY }, area);
-    petWindow.setBounds(next, false);
-    if (next.x === bounds.x || Date.now() - started >= durationMs) stopWalk();
-  }, 40);
 }
 
 function companionBusy(): boolean { return taskCompanion?.status().focus.phase === 'running'; }
 function companionQuiet(): boolean { return Boolean(taskCompanion && isQuiet(taskCompanion.status().preferences, new Date())); }
 
 function scheduleAutonomousWalk(): void {
-  if (walkTimer) clearTimeout(walkTimer);
-  if (!spec.features.autonomousMovement) return;
-  walkTimer = setTimeout(() => {
-    if (petWindow && !petWindow.isDestroyed() && petWindow.isVisible() && stats.mood >= 25 && !dragSession && !companionBusy() && !companionQuiet()) {
-      const bounds = petWindow.getBounds();
-      const area = petWorkArea();
-      let dir: 1 | -1 = Math.random() < 0.5 ? -1 : 1;
-      if (bounds.x <= area.x + 4) dir = 1;
-      if (bounds.x + bounds.width >= area.x + area.width - 4) dir = -1;
-      walkPet(dir, 1200 + Math.floor(Math.random() * 1000));
-    }
-    scheduleAutonomousWalk();
-  }, 18000 + Math.floor(Math.random() * 22000));
+  windowController.scheduleAutonomousWalk(
+    () => Boolean(
+      petWindow
+      && !petWindow.isDestroyed()
+      && petWindow.isVisible()
+      && stats.mood >= 25
+      && !windowController.isDragging()
+      && !companionBusy()
+      && !companionQuiet(),
+    ),
+    spec.features.autonomousMovement,
+  );
 }
 
 function markInteracted(): void {
@@ -391,20 +401,29 @@ function startActivityWatcher(): void {
     const delta = now - lastPresenceTick;
     lastPresenceTick = now;
     if (idle < 3) {
-      presenceMs += delta;
       if (settings.typingReaction && idle < 2 && now - lastInteractionAt > 12_000 && !companionBusy() && !companionQuiet()) {
         sendActivity({ kind: 'typing', stateId: 'peek', durationMs: 900 });
         lastInteractionAt = now - 4000;
       }
-      if (settings.sedentaryReminder && presenceMs >= 45 * 60_000 && now - lastSedentaryAt > 40 * 60_000 && !companionBusy() && !companionQuiet()) {
-        lastSedentaryAt = now;
-        presenceMs = 0;
+      const reminder = proactiveCompanion.recordPresence(delta, {
+        sedentaryEnabled: settings.sedentaryReminder,
+        waterEnabled: settings.waterReminder !== false,
+        busy: companionBusy(),
+        quiet: companionQuiet(),
+      });
+      if (reminder) {
         playSound('notify');
-        sendActivity({ kind: 'notify', stateId: 'notify', durationMs: 1800, feedback: '坐太久啦，起来走走～' });
-        walkPet(1, 3200);
+        sendActivity({ kind: 'notify', stateId: reminder.kind === 'water' ? 'happy' : 'notify', durationMs: 1800, feedback: reminder.feedback });
+        if (reminder.walk) windowController.walkPet(1, 3200);
+      } else if (!e2eMode && !companionBusy() && !companionQuiet()) {
+        const greeting = proactiveCompanion.checkGreeting(settings.greetingEnabled !== false, effectiveDisplayName());
+        if (greeting) {
+          playSound('notify');
+          sendActivity({ kind: 'notify', stateId: greeting.stateId, durationMs: 2000, feedback: greeting.feedback });
+        }
       }
     } else if (idle > 180) {
-      presenceMs = 0;
+      proactiveCompanion.resetPresence();
     }
   }, 4000);
 }
@@ -427,14 +446,7 @@ function startDecayLoop(): void {
 }
 
 function positionAbovePet(window: BrowserWindow): void {
-  if (!petWindow) return;
-  const petBounds = petWindow.getBounds();
-  const target = window.getBounds();
-  const workArea = screen.getDisplayMatching(petBounds).workArea;
-  const x = Math.min(workArea.x + workArea.width - target.width, Math.max(workArea.x, petBounds.x + Math.round((petBounds.width - target.width) / 2)));
-  const preferredY = petBounds.y - target.height - 12;
-  const y = preferredY >= workArea.y ? preferredY : Math.min(workArea.y + workArea.height - target.height, petBounds.y + petBounds.height + 12);
-  window.setPosition(x, y, false);
+  windowController.positionAbovePet(window);
 }
 
 function createWindows(): void {
@@ -457,7 +469,14 @@ function createWindows(): void {
   petWindow.on('hide', () => petBubble.hide());
   petWindow.once('ready-to-show', () => {
     applyPetSettings();
-    petWindow?.center();
+    if (settings.petPosition) {
+      const size = petSize();
+      const targetRect: Rect = { x: settings.petPosition.x, y: settings.petPosition.y, width: size, height: size };
+      const area = screen.getDisplayMatching(targetRect).workArea;
+      petWindow?.setBounds(clampPetBounds(targetRect, area), false);
+    } else {
+      petWindow?.center();
+    }
     if (e2eMode) petWindow?.showInactive();
     else petWindow?.show();
     runtimeWindowReady = Boolean(petWindow?.isVisible());
@@ -537,7 +556,7 @@ function broadcastStats(): void {
 
 function sendActivity(activity: StateActivity): void {
   // Never leave the window sliding after a different animation takes over.
-  if (activity.stateId && activity.kind !== 'move') stopWalk();
+  if (activity.stateId && activity.kind !== 'move') windowController.stopWalk();
   if (activity.stateId) interactionReplies.cancel();
   if (petWindow && !petWindow.isDestroyed()) petWindow.webContents.send('state:activity', activity);
 }
@@ -558,7 +577,7 @@ async function triggerInteraction(id: string): Promise<InteractionResult> {
   const feedback = interactionReplies.fallback(interaction);
   const result: InteractionResult = { interaction, feedback, stats: publicStats() };
   sendActivity({ kind: 'interaction', stateId: interaction.stateId, durationMs: interaction.durationMs, feedback });
-  if (interaction.id === 'take-walk') walkPet(1, interaction.durationMs);
+  if (interaction.id === 'take-walk') windowController.walkPet(1, interaction.durationMs);
   if (interaction.id === 'pet-head') playSound('pet');
   else if (interaction.id === 'feed-snack') playSound('eat');
   else playSound('notify');
@@ -588,7 +607,7 @@ async function recordTurn(text: string | undefined, reply: ChatMessage, sentAt?:
 function serializeChat<T>(run: () => Promise<T>): Promise<T> {
   const result = chatQueue.then(run); chatQueue = result.catch(() => {}); return result;
 }
-async function chatTurn(text: string): Promise<ChatMessage> {
+async function chatTurn(text: string, requestId?: string): Promise<ChatMessage & { expressionState?: string }> {
   const sentAt = new Date().toISOString();
   const recordReply = (reply: ChatMessage) => recordTurn(text, reply, sentAt);
   const newsReply = await news.turn(text);
@@ -597,15 +616,19 @@ async function chatTurn(text: string): Promise<ChatMessage> {
   const local = personalReminder(text, new Date(), taskList.status().connected);
   if (local) {
     try {
-      const saved = await createReminder(local);
+      const saved = await reminderService.create(local);
       return recordReply({ role: 'assistant', source: 'reminder', content: `已保存${local.repeat === 'none' ? '' : local.repeat === 'daily' ? '每日' : '工作日'}提醒：“${saved.text}”。`,
         cards: [{ kind: 'reminder', title: saved.text, state: 'saved', detail: `${new Date(Date.parse(saved.dueAt) + 8 * 3600_000).toISOString().slice(0, 16).replace('T', ' ')} · 北京时间 · 本机提醒${local.repeat !== 'none' ? ' · 重复提醒不创建任务' : ''}` }] });
     } catch { return recordReply({ role: 'assistant', source: 'reminder', content: '提醒保存失败，请检查本机存储后重试。', cards: [{ kind: 'error', title: '提醒尚未保存', state: 'failed' }] }); }
   }
   const taskReply = await taskListChat.turn(text);
   if (taskReply !== undefined) return recordReply(taskReply);
-  const fallback = replyToChat(text, { name: effectiveDisplayName(), mood: stats.mood, affection: stats.affection });
-  let reply = fallback;
+  const fallback = replyToChatRich(text, { name: effectiveDisplayName(), mood: stats.mood, affection: stats.affection });
+  let reply = fallback.reply;
+  let expressionState: string | undefined = fallback.stateId;
+  if (requestId && dashboardWindow && !dashboardWindow.isDestroyed()) {
+    dashboardWindow.webContents.send('chat:stream', { requestId, phase: 'start' });
+  }
   if (aiConfig) {
     const now = new Date();
     const weekday = ['日', '一', '二', '三', '四', '五', '六'][now.getDay()];
@@ -613,41 +636,77 @@ async function chatTurn(text: string): Promise<ChatMessage> {
     const promptLines = [
       `你是桌面宠物"${effectiveDisplayName()}"，一个住在用户电脑上的可爱小伙伴。`,
       `性格：${spec.character.personality.join('、')}。`,
+      aiConfig.persona ? `额外设定：${aiConfig.persona}` : '',
       `当前状态：好感度 ${stats.affection}/300，心情 ${stats.mood}/100。`,
       `现在的时间是：${timeText}。回答与日期/时间相关的问题时以此为准。`,
-      '用中文回答，语气口语化、可爱、简短（尽量不超过40个字），不要使用 markdown 格式。',
-    ];
+      '用中文回答，语气口语化、可爱、简短（尽量不超过60个字），不要使用 markdown 格式。',
+    ].filter(Boolean);
     const city = aiConfig.city ?? '北京';
     const weather = await fetchWeatherText(city);
     if (weather) promptLines.push(`实时天气：${weather}。用户问天气时以此为准。`);
-    promptLines.push(...await buildContextLines(reminders));
-    if (spec.features.reminders) promptLines.push(...aiReminderPromptLines());
+    promptLines.push(...await buildContextLines(reminderService.list()));
+    promptLines.push(...memoryStore.promptLines());
+    promptLines.push(...aiActionPromptLines(spec.features.reminders));
     promptLines.push('未收到真实执行结果时，不要声称已经添加、保存、修改或完成任务。');
     const messages: AiChatMessage[] = [{ role: 'system', content: promptLines.join('\n') }, ...chatHistory.filter((item) => !item.source || item.source === 'chat').slice(-10).map(({ role, content }) => ({ role, content })), { role: 'user', content: text }];
     try {
-      reply = await chatWithAi(aiConfig, messages);
-      if (reply.includes(AI_ACTION_MARKER)) {
-        const action = parseAiReminderAction(reply);
-        reply = stripAiReminderAction(reply) || '好哒，已经帮你记下啦！';
-        if (action) {
-          try {
-            const reminder = await saveUnifiedReminder(action);
-            void logger?.write('info', 'ai-reminder-created', { text: reminder.text, dueAt: reminder.dueAt, repeat: reminder.repeat });
-          } catch (error) {
-            void logger?.write('warn', 'ai-reminder-invalid', { message: error instanceof Error ? error.message : String(error) });
-            reply = '提醒没有保存成功，请重新告诉我提醒内容和时间。';
-          }
-        } else {
-          void logger?.write('warn', 'ai-reminder-parse-failed', { reply: reply.slice(0, 200) });
-          reply = '提醒时间或内容未能识别，尚未保存。请补充具体内容和时间。';
+      const rawReply = await chatWithAiStream(aiConfig, messages, (delta) => {
+        if (requestId && dashboardWindow && !dashboardWindow.isDestroyed()) {
+          dashboardWindow.webContents.send('chat:stream', { requestId, phase: 'delta', delta });
+        }
+      });
+      const actions = parseAiActions(rawReply);
+      reply = stripAllAiActions(rawReply);
+      expressionState = actions.expression?.state;
+      if (actions.reminder) {
+        try {
+          const reminder = await saveUnifiedReminder(actions.reminder);
+          void logger?.write('info', 'ai-reminder-created', { text: reminder.text, dueAt: reminder.dueAt, repeat: reminder.repeat });
+          if (!reply) reply = '好哒，已经帮你记下啦！';
+        } catch (error) {
+          void logger?.write('warn', 'ai-reminder-invalid', { message: error instanceof Error ? error.message : String(error) });
+          reply = '提醒没有保存成功，请重新告诉我提醒内容和时间。';
+        }
+      } else if (rawReply.includes('【设定提醒】')) {
+        void logger?.write('warn', 'ai-reminder-parse-failed', { reply: rawReply.slice(0, 200) });
+        reply = '提醒时间或内容未能识别，尚未保存。请补充具体内容和时间。';
+      }
+      if (actions.cancelReminder) {
+        const removed = await reminderService.removeByKeyword(actions.cancelReminder.keyword);
+        if (removed) {
+          void logger?.write('info', 'ai-reminder-removed', { text: removed.text });
+          if (!reply) reply = `好哒，已经把「${removed.text}」取消啦！`;
         }
       }
+      if (actions.focus) {
+        try {
+          if (actions.focus.action === 'start') {
+            await taskCompanion.focus({ action: 'start', minutes: actions.focus.minutes ?? settings.pomodoroWorkMin ?? 25 });
+            if (!reply) reply = `开始专注 ${actions.focus.minutes ?? settings.pomodoroWorkMin ?? 25} 分钟，加油！`;
+          } else {
+            await taskCompanion.focus({ action: 'stop' });
+            if (!reply) reply = '好哒，已经帮你停掉专注计时啦！';
+          }
+        } catch (error) {
+          void logger?.write('warn', 'ai-focus-failed', { message: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      if (actions.memory) {
+        const nextMemories = await memoryStore.add(actions.memory.fact);
+        if (dashboardWindow && !dashboardWindow.isDestroyed()) dashboardWindow.webContents.send('memory:updated', nextMemories);
+      }
+      if (!reply) reply = '好哒，我记住啦！';
     } catch (error) {
       void logger?.write('warn', 'ai-chat-failed', { message: error instanceof Error ? error.message : String(error) });
-      reply = fallback;
+      reply = fallback.reply;
+      expressionState = fallback.stateId;
     }
   }
-  return recordReply({ role: 'assistant', source: 'chat', content: reply });
+  if (requestId && dashboardWindow && !dashboardWindow.isDestroyed()) {
+    dashboardWindow.webContents.send('chat:stream', { requestId, phase: 'done', fullText: reply });
+  }
+  const saved = await recordReply({ role: 'assistant', source: 'chat', content: reply });
+  return { ...saved, expressionState };
 }
 
 function showReminderComposer(): void {
@@ -687,6 +746,13 @@ function showDashboard(mode: 'quick' | 'full' = 'full'): void {
   broadcastStats();
 }
 
+function setPetVisibility(visible: boolean): void {
+  if (!petWindow || petWindow.isDestroyed()) return;
+  if (visible) petWindow.show();
+  else petWindow.hide();
+  createTrayMenuRefresh();
+}
+
 function buildPetMenu(): Electron.MenuItemConstructorOptions[] {
   const items: Electron.MenuItemConstructorOptions[] = [];
   if (spec.features.interactions) {
@@ -696,10 +762,25 @@ function buildPetMenu(): Electron.MenuItemConstructorOptions[] {
     if (spec.experience.interactions.length) items.push({ type: 'separator' });
   }
   if (spec.features.reminders) items.push({ label: '⏰ 添加提醒', click: showReminderComposer });
-  if (spec.features.dashboard) items.push({ label: `🏠 ${effectiveDisplayName()}的小屋`, click: () => showDashboard() });
+  if (spec.features.dashboard) {
+    items.push({ label: `🏠 ${effectiveDisplayName()}的小屋`, click: () => showDashboard() });
+    items.push({
+      label: '🎨 角色换肤',
+      click: () => {
+        showDashboard('full');
+        if (dashboardWindow && !dashboardWindow.isDestroyed()) {
+          if (dashboardWindow.webContents.isLoadingMainFrame()) {
+            dashboardWindow.webContents.once('did-finish-load', () => dashboardWindow?.webContents.send('dashboard:nav', 'interact'));
+          } else {
+            dashboardWindow.webContents.send('dashboard:nav', 'interact');
+          }
+        }
+      },
+    });
+  }
   if (spec.features.filePocket) items.push({ label: '📁 打开文件口袋', click: () => void openPocket() });
   items.push({ type: 'separator' });
-  items.push({ label: petWindow?.isVisible() ? '🙈 隐藏桌宠' : `🐾 显示${effectiveDisplayName()}`, click: () => { petWindow?.isVisible() ? petWindow.hide() : petWindow?.show(); } });
+  items.push({ label: petWindow?.isVisible() ? '🙈 隐藏桌宠' : `🐾 显示${effectiveDisplayName()}`, click: () => setPetVisibility(!petWindow?.isVisible()) });
   items.push({ label: settings.clickThrough ? '🖱️ 关闭鼠标穿透' : '🖱️ 开启鼠标穿透', click: () => void saveSettings({ ...settings, clickThrough: !settings.clickThrough }) });
   return items;
 }
@@ -712,13 +793,13 @@ function createTray(): void {
   tray = new Tray(trayImage.resize({ width: 32, height: 32, quality: 'best' }));
   tray.setToolTip(effectiveDisplayName());
   tray.setContextMenu(Menu.buildFromTemplate(trayTemplate()));
-  tray.on('click', () => petWindow?.isVisible() ? petWindow.hide() : petWindow?.show());
+  tray.on('click', () => setPetVisibility(!petWindow?.isVisible()));
 }
 
 function trayTemplate(): Electron.MenuItemConstructorOptions[] {
   const visible = Boolean(petWindow?.isVisible());
   const items: Electron.MenuItemConstructorOptions[] = [
-    { label: visible ? '🙈 隐藏桌宠' : `🐾 显示${effectiveDisplayName()}`, click: () => { petWindow?.isVisible() ? petWindow.hide() : petWindow?.show(); } },
+    { label: visible ? '🙈 隐藏桌宠' : `🐾 显示${effectiveDisplayName()}`, click: () => setPetVisibility(!petWindow?.isVisible()) },
     { label: `🏠 ${effectiveDisplayName()}的小屋`, click: () => showDashboard() },
     { label: updates?.status().latestVersion ? `⬇ 新版本 ${updates.status().latestVersion} · 打开更新` : '检查桌宠更新', click: () => { showDashboard(); if (dashboardWindow && !dashboardWindow.isDestroyed()) dashboardWindow.webContents.send('updates:open'); void updates?.check(); } },
     { label: settings.clickThrough ? '🖱️ 关闭鼠标穿透' : '🖱️ 开启鼠标穿透', click: () => void saveSettings({ ...settings, clickThrough: !settings.clickThrough }) },
@@ -737,6 +818,9 @@ async function saveSettings(next: Settings): Promise<Settings> {
   restartTypingListener();
   createTrayMenuRefresh();
   broadcastDisplayName();
+  for (const win of [petWindow, reminderWindow, dashboardWindow]) {
+    if (win && !win.isDestroyed()) win.webContents.send('settings:updated', settings);
+  }
   return settings;
 }
 
@@ -769,14 +853,7 @@ function restartTypingListener(): void {
   void logger?.write(typingStatus.enabled ? 'info' : 'warn', 'typing-listener-status', typingStatus as unknown as Record<string, unknown>);
 }
 
-function clearReminderTimer(id: string): void {
-  const timer = reminderTimers.get(id);
-  if (timer) clearTimeout(timer);
-  reminderTimers.delete(id);
-}
-
 function fireReminderUi(reminder: Reminder): void {
-  lastDueReminder = reminder;
   playSound('notify');
   if (reminderWindow) {
     positionAbovePet(reminderWindow);
@@ -791,57 +868,21 @@ function fireReminderUi(reminder: Reminder): void {
   sendActivity({ kind: 'notify', stateId: state?.id, durationMs: 1800, feedback: reminder.text });
 }
 
-function scheduleReminder(reminder: Reminder): void {
-  clearReminderTimer(reminder.id);
-  const delay = nextReminderDelay(reminder.dueAt);
-  reminderTimers.set(reminder.id, setTimeout(() => {
-    reminderTimers.delete(reminder.id);
-    if (Date.parse(reminder.dueAt) > Date.now()) {
-      scheduleReminder(reminder);
-      return;
-    }
-    if (companionQuiet()) {
-      reminderTimers.set(reminder.id, setTimeout(() => scheduleReminder(reminder), 30_000)); return;
-    }
-    fireReminderUi(reminder);
-    if (reminder.repeat && reminder.repeat !== 'none') {
-      reminder.dueAt = nextRepeatDueAt(reminder.dueAt, reminder.repeat);
-      void persistReminders();
-      scheduleReminder(reminder);
-    } else {
-      reminders = reminders.filter((r) => r.id !== reminder.id);
-      void persistReminders();
-    }
-    notifyRemindersUpdated();
-  }, delay));
-}
-
-async function persistReminders(): Promise<void> {
-  await atomicWriteJson(userFile('reminders.json'), reminders);
-}
-
-async function createReminder(input: { text: string; dueAt: string; repeat?: ReminderRepeat }): Promise<Reminder> {
-  assertReminderInput(input);
-  if (!input.text.trim() || Date.parse(input.dueAt) <= Date.now()) throw new Error('提醒内容不能为空，时间需要晚于现在。');
-  const reminder: Reminder = {
-    id: randomUUID(),
-    text: input.text.trim(),
-    dueAt: new Date(input.dueAt).toISOString(),
-    createdAt: new Date().toISOString(),
-    repeat: input.repeat ?? 'none',
-  };
-  const next = [...reminders, reminder];
-  await atomicWriteJson(userFile('reminders.json'), next);
-  reminders = next;
-  scheduleReminder(reminder);
-  notifyRemindersUpdated();
-  return reminder;
+function applyChatExpression(stateId: string | undefined, feedback?: string): void {
+  if (companionBusy() || companionQuiet()) return;
+  const targetState = stateId || 'notify';
+  if (targetState === 'walk-left' || targetState === 'walk-right') {
+    windowController.walkPet(targetState === 'walk-left' ? -1 : 1, 2000);
+    if (feedback) sendActivity({ kind: 'interaction-reply', feedback });
+  } else {
+    sendActivity({ kind: 'interaction', stateId: targetState, durationMs: 1600, feedback });
+  }
 }
 
 async function saveUnifiedReminder(input: { text: string; dueAt: string; repeat?: ReminderRepeat }): Promise<Reminder> {
   assertReminderInput(input);
   if (!input.text.trim() || Date.parse(input.dueAt) <= Date.now()) throw new Error('提醒内容不能为空，时间需要晚于现在。');
-  if (!taskList.status().connected || (input.repeat && input.repeat !== 'none')) return createReminder(input);
+  if (!taskList.status().connected || (input.repeat && input.repeat !== 'none')) return reminderService.create(input);
   const revision = taskList.accountRevision();
   const pending = await taskList.list('pending', revision);
   const matches = pending.items.filter((item) => normalizeTaskName(item.name) === normalizeTaskName(input.text.trim()));
@@ -923,7 +964,11 @@ function registerIpc(): void {
     const message = payload && typeof payload === 'object' && 'message' in payload && typeof payload.message === 'string'
       ? payload.message.slice(0, 2000)
       : 'Unknown renderer bootstrap failure';
-    await fatalExit(`${role}-renderer-bootstrap-failed`, new Error(message), { role });
+    if (!runtimeCommitted) {
+      await fatalExit(`${role}-renderer-bootstrap-failed`, new Error(message), { role });
+    } else {
+      void logger?.write('error', `${role}-renderer-runtime-error`, { role, message });
+    }
   });
   ipcMain.handle('runtime:ready', async (event, report: unknown) => {
     assertSender(event, ['pet']);
@@ -942,13 +987,19 @@ function registerIpc(): void {
   });
   ipcMain.handle('settings:get', (event) => { assertSender(event, ['pet', 'reminder', 'dashboard']); return settings; });
   ipcMain.handle('settings:update', async (event, patch: unknown) => {
-    assertSender(event, ['dashboard']);
+    const role = assertSender(event, ['dashboard', 'pet']);
     assertSettingsPatch(patch);
+    if (role === 'pet') {
+      const keys = Object.keys(patch);
+      if (keys.length !== 1 || keys[0] !== 'petScale') {
+        throw new Error('Pet renderer may only update petScale');
+      }
+    }
     return saveSettings(parseSettings({ ...settings, ...patch }));
   });
-  ipcMain.handle('reminders:list', (event) => { assertSender(event, ['dashboard', 'reminder']); return reminders; });
+  ipcMain.handle('reminders:list', (event) => { assertSender(event, ['dashboard', 'reminder']); return reminderService.list(); });
   ipcMain.handle('reminders:feed', async (event) => {
-    assertSender(event, ['dashboard']); const items: Reminder[] = reminders.map((item) => ({ ...item, source: 'local' }));
+    assertSender(event, ['dashboard']); const items: Reminder[] = reminderService.list().map((item) => ({ ...item, source: 'local' }));
     try {
       if (taskList.status().connected) {
         const pending = await taskList.list('pending', taskList.accountRevision());
@@ -967,33 +1018,13 @@ function registerIpc(): void {
     if (typeof id !== 'string' || id.length > 100) throw new TypeError('Invalid reminder id');
     if (source !== undefined && source !== 'local' && source !== 'task') throw new TypeError('Invalid reminder source');
     if (source === 'task') { await taskList.update({ id, kind: 'daily', patch: { reminderAt: null } }); notifyRemindersUpdated(); notifyTaskListUpdated(); return true; }
-    const oldLength = reminders.length;
-    const next = reminders.filter((item) => item.id !== id);
-    await atomicWriteJson(userFile('reminders.json'), next); reminders = next; clearReminderTimer(id);
-    notifyRemindersUpdated();
-    return oldLength !== reminders.length;
+    return reminderService.remove(id);
   });
   ipcMain.handle('reminders:snooze', async (event, id: unknown, minutes: unknown) => {
     assertSender(event, ['dashboard', 'reminder']);
     if (typeof id !== 'string' || id.length > 100) throw new TypeError('Invalid reminder id');
     if (typeof minutes !== 'number' || ![5, 10, 15].includes(minutes)) throw new TypeError('Invalid snooze minutes');
-    let reminder = reminders.find((item) => item.id === id);
-    if (!reminder) {
-      reminder = {
-        id,
-        text: lastDueReminder?.id === id ? lastDueReminder.text : '稍后提醒',
-        dueAt: new Date(Date.now() + minutes * 60_000).toISOString(),
-        createdAt: new Date().toISOString(),
-        repeat: 'none',
-      };
-      reminders.push(reminder);
-    } else {
-      reminder.dueAt = new Date(Date.now() + minutes * 60_000).toISOString();
-    }
-    await persistReminders();
-    scheduleReminder(reminder);
-    notifyRemindersUpdated();
-    return reminder;
+    return reminderService.snooze(id, minutes);
   });
   ipcMain.handle('chat:send', async (event, text: unknown) => {
     assertSender(event, ['dashboard']);
@@ -1004,13 +1035,20 @@ function registerIpc(): void {
     void persistStats();
     broadcastStats();
     const reply = await serializeChat(() => chatTurn(text));
-    if (!companionBusy()) sendActivity({ kind: 'interaction', stateId: 'notify', durationMs: 1600, feedback: reply.content });
+    applyChatExpression(reply.expressionState, reply.content);
     return reply.content;
   });
-  ipcMain.handle('chat:turn', (event, text: unknown) => {
+  ipcMain.handle('chat:turn', (event, text: unknown, requestId: unknown) => {
     assertSender(event, ['dashboard']);
     if (typeof text !== 'string' || !text.trim() || text.length > 500) throw new TypeError('Invalid chat text');
-    markInteracted(); return serializeChat(() => chatTurn(text.trim()));
+    const safeRequestId = typeof requestId === 'string' && requestId.length <= 80 ? requestId : undefined;
+    markInteracted();
+    return serializeChat(async () => {
+      const reply = await chatTurn(text.trim(), safeRequestId);
+      if (reply.source === 'chat') applyChatExpression(reply.expressionState);
+      const { expressionState: _expr, ...publicMessage } = reply;
+      return publicMessage;
+    });
   });
   ipcMain.handle('chat:act', (event, id: unknown) => {
     assertSender(event, ['dashboard']);
@@ -1023,21 +1061,30 @@ function registerIpc(): void {
     await serializeChat(async () => { chatHistory = []; taskListChat.reset(); news.reset(); await persistChatHistory(); });
   });
   ipcMain.handle('ai:status', (event) => { assertSender(event, ['dashboard']); return Boolean(aiConfig); });
-  ipcMain.handle('ai:configuration', (event) => { assertSender(event, ['dashboard']); return { baseUrl: aiConfig?.baseUrl ?? 'https://open.bigmodel.cn/api/paas/v4', model: aiConfig?.model ?? 'glm-4-flash', city: aiConfig?.city ?? '北京', configured: Boolean(aiConfig) }; });
+  ipcMain.handle('ai:configuration', (event) => {
+    assertSender(event, ['dashboard']);
+    return getPublicAiConfiguration(app.getPath('userData'), aiConfig);
+  });
   ipcMain.handle('ai:configure', async (event, input: unknown) => {
     assertSender(event, ['dashboard']);
-    const data = input as Partial<AiConfig> | null;
-    if (!data || typeof data.baseUrl !== 'string' || typeof data.model !== 'string' || !data.model.trim() || data.model.length > 150
-      || (data.apiKey !== undefined && (typeof data.apiKey !== 'string' || data.apiKey.length > 2000)) || (data.city !== undefined && (typeof data.city !== 'string' || data.city.length > 50))) throw new Error('请检查 AI 地址、模型和密钥。');
-    const url = new URL(data.baseUrl);
-    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) throw new Error('AI 地址请使用 HTTPS，或本机服务地址。');
-    if (url.username || url.password || url.search || url.hash) throw new Error('AI 地址不能包含密码或查询参数。');
-    const key = data.apiKey?.trim() || aiConfig?.apiKey;
-    if (!key) throw new Error('请输入 API Key。');
-    const next: AiConfig = { baseUrl: data.baseUrl.trim().replace(/\/+$/, ''), model: data.model.trim(), apiKey: key, city: data.city?.trim() || '北京' };
-    await atomicWriteJson(userFile('ai-config.json'), next); aiConfig = next;
+    aiConfig = await saveAiConfiguration(app.getPath('userData'), input as ConfigureAiInput, aiConfig);
   });
   ipcMain.handle('ai:test', async (event) => { assertSender(event, ['dashboard']); if (!aiConfig) throw new Error('请先保存 AI 配置。'); await chatWithAi(aiConfig, [{ role: 'user', content: '请回复：连接成功' }], { maxTokens: 20, timeoutMs: 10000 }); });
+  ipcMain.handle('memory:list', (event) => { assertSender(event, ['dashboard']); return memoryStore.list(); });
+  ipcMain.handle('memory:add', async (event, text: unknown) => {
+    assertSender(event, ['dashboard']);
+    if (typeof text !== 'string' || !text.trim()) throw new TypeError('Invalid memory text');
+    const items = await memoryStore.add(text);
+    if (dashboardWindow && !dashboardWindow.isDestroyed()) dashboardWindow.webContents.send('memory:updated', items);
+    return items;
+  });
+  ipcMain.handle('memory:remove', async (event, id: unknown) => {
+    assertSender(event, ['dashboard']);
+    if (typeof id !== 'string' || !id) throw new TypeError('Invalid memory id');
+    const items = await memoryStore.remove(id);
+    if (dashboardWindow && !dashboardWindow.isDestroyed()) dashboardWindow.webContents.send('memory:updated', items);
+    return items;
+  });
   ipcMain.handle('task-list:status', (event) => { assertSender(event, ['dashboard']); return taskList.status(); });
   ipcMain.handle('task-list:login', (event, input: unknown) => { assertSender(event, ['dashboard']); return serializeChat(async () => { await taskCompanion.suspend(); const result = await taskList.login(input); taskListChat.reset(); taskCompanion.status(); notifyTaskListUpdated(); return result; }); });
   ipcMain.handle('task-list:logout', (event) => { assertSender(event, ['dashboard']); return serializeChat(async () => { await taskCompanion.suspend(); const result = await taskList.logout(); taskListChat.reset(); taskCompanion.status(); notifyTaskListUpdated(); return result; }); });
@@ -1084,6 +1131,63 @@ function registerIpc(): void {
     assertInteractionId(id);
     return triggerInteraction(id);
   });
+  ipcMain.handle('interactions:quick-focus', async (event) => {
+    assertSender(event, ['pet', 'dashboard']);
+    const phase = taskCompanion.status().focus.phase;
+    if (phase === 'running') {
+      await taskCompanion.focus({ action: 'pause' });
+      return '暂停专注啦，歇一会儿～';
+    }
+    if (phase === 'paused') {
+      await taskCompanion.focus({ action: 'resume' });
+      return '继续专注！我会安安静静陪着你～';
+    }
+    const workMin = settings.pomodoroWorkMin ?? 25;
+    await taskCompanion.focus({ action: 'start', minutes: workMin });
+    return `开始专注 ${workMin} 分钟，加油！`;
+  });
+  ipcMain.handle('skins:status', (event) => {
+    assertSender(event, ['pet', 'dashboard']);
+    return skinStore.getInfo();
+  });
+  ipcMain.handle('skins:assets', (event) => {
+    assertSender(event, ['pet', 'dashboard']);
+    return skinStore.loadAssets();
+  });
+  ipcMain.handle('skins:import-image', async (event) => {
+    assertSender(event, ['dashboard']);
+    const result = await dialog.showOpenDialog(dashboardWindow ?? petWindow!, {
+      title: '选择自定义桌宠皮肤图片',
+      properties: ['openFile'],
+      filters: [{ name: 'PNG / WebP 图片', extensions: ['png', 'webp'] }],
+    });
+    if (result.canceled || !result.filePaths[0]) return skinStore.getInfo();
+    const info = await skinStore.importImage(result.filePaths[0]);
+    await saveSettings(parseSettings({ ...settings, skinId: 'custom' }));
+    broadcastSkinUpdated(info);
+    return info;
+  });
+  ipcMain.handle('skins:import-folder', async (event) => {
+    assertSender(event, ['dashboard']);
+    const result = await dialog.showOpenDialog(dashboardWindow ?? petWindow!, {
+      title: '选择自定义动作皮肤文件夹（含 idle-01、happy-01 等 PNG）',
+      properties: ['openDirectory'],
+    });
+    if (result.canceled || !result.filePaths[0]) return skinStore.getInfo();
+    const info = await skinStore.importFolder(result.filePaths[0], [...expectedRuntimeAssets]);
+    await saveSettings(parseSettings({ ...settings, skinId: 'custom' }));
+    broadcastSkinUpdated(info);
+    return info;
+  });
+  ipcMain.handle('skins:clear', async (event) => {
+    assertSender(event, ['dashboard']);
+    const info = await skinStore.clear();
+    if (settings.skinId === 'custom') {
+      await saveSettings(parseSettings({ ...settings, skinId: 'classic' }));
+    }
+    broadcastSkinUpdated(info);
+    return info;
+  });
   ipcMain.handle('files:put', async (event, paths: unknown) => {
     assertSender(event, ['pet']);
     if (!spec.features.filePocket) throw new Error('File pocket is disabled');
@@ -1108,50 +1212,40 @@ function registerIpc(): void {
   ipcMain.handle('files:open-pocket', async (event) => { assertSender(event, ['pet', 'dashboard']); await openPocket(); });
   ipcMain.handle('window:drag-begin', (event) => {
     const role = assertSender(event, ['pet', 'dashboard']);
-    const window = role === 'pet' ? petWindow : dashboardWindow;
-    if (!window) return;
-    if (role === 'pet' && !spec.features.drag) return;
-    if (role === 'pet') stopWalk();
-    dragSession = { bounds: window.getBounds(), cursor: screen.getCursorScreenPoint() };
+    windowController.beginDrag(role, spec.features.drag);
   });
   ipcMain.handle('window:drag-update', (event) => {
     const role = assertSender(event, ['pet', 'dashboard']);
-    const window = role === 'pet' ? petWindow : dashboardWindow;
-    if (!window || !dragSession) return;
-    window.setBounds(draggedBounds(dragSession.bounds, dragSession.cursor, screen.getCursorScreenPoint()), false);
+    windowController.updateDrag(role);
   });
   ipcMain.handle('window:drag-end', (event) => {
     const role = assertSender(event, ['pet', 'dashboard']);
-    const window = role === 'pet' ? petWindow : dashboardWindow;
-    if (!window || !dragSession) return;
-    dragSession = undefined;
-    if (role === 'pet') {
-      const point = screen.getCursorScreenPoint();
-      const workArea = screen.getDisplayNearestPoint(point).workArea;
-      const snapped = settings.edgeSnap ? snapPetBounds(window.getBounds(), workArea) : clampPetBounds(window.getBounds(), workArea);
-      window.setBounds(snapped, true);
-      if (settings.edgeSnap) {
-        const state = stateForTrigger('window:edge-snap');
-        sendActivity({ kind: 'edge-snap', stateId: state?.id, durationMs: 900 });
-      }
+    windowController.endDrag(role, settings.edgeSnap);
+  });
+  ipcMain.handle('window:set-ignore-mouse', (event, ignore: unknown) => {
+    assertSender(event, ['pet']);
+    if (!petWindow || petWindow.isDestroyed()) return;
+    if (settings.clickThrough) {
+      petWindow.setIgnoreMouseEvents(true, { forward: true });
+      return;
     }
+    if (settings.smartClickThrough === false) {
+      petWindow.setIgnoreMouseEvents(false);
+      return;
+    }
+    petWindow.setIgnoreMouseEvents(Boolean(ignore), Boolean(ignore) ? { forward: true } : undefined);
   });
   ipcMain.handle('window:resize-begin', (event) => {
     assertSender(event, ['dashboard']);
-    if (!dashboardWindow) return;
-    resizeSession = { bounds: dashboardWindow.getBounds(), cursor: screen.getCursorScreenPoint() };
+    windowController.beginResize();
   });
   ipcMain.handle('window:resize-update', (event) => {
     assertSender(event, ['dashboard']);
-    if (!dashboardWindow || !resizeSession) return;
-    const current = screen.getCursorScreenPoint();
-    const width = resizeSession.bounds.width + (current.x - resizeSession.cursor.x);
-    const height = resizeSession.bounds.height + (current.y - resizeSession.cursor.y);
-    dashboardWindow.setSize(Math.round(Math.max(320, width)), Math.round(Math.max(400, height)), false);
+    windowController.updateResize();
   });
   ipcMain.handle('window:resize-end', (event) => {
     assertSender(event, ['dashboard']);
-    resizeSession = undefined;
+    windowController.endResize();
   });
   ipcMain.handle('window:show-context-menu', (event) => {
     assertSender(event, ['pet']);
@@ -1168,7 +1262,7 @@ function registerIpc(): void {
   });
   ipcMain.handle('window:hide-reminder', (event) => { assertSender(event, ['reminder']); reminderWindow?.hide(); });
   ipcMain.handle('window:hide-dashboard', (event) => { assertSender(event, ['dashboard']); dashboardWindow?.hide(); });
-  ipcMain.handle('window:hide-pet', (event) => { assertSender(event, ['pet', 'dashboard']); petWindow?.hide(); });
+  ipcMain.handle('window:hide-pet', (event) => { assertSender(event, ['pet', 'dashboard']); setPetVisibility(false); });
 }
 
 async function initialize(): Promise<void> {
@@ -1186,9 +1280,16 @@ async function initialize(): Promise<void> {
   await updates.restore();
   const previousUpdateFailure = await portableUpdate.previousFailure();
   if (previousUpdateFailure) updates.startupNotice(previousUpdateFailure);
-  reminders = await readValidatedJson(userFile('reminders.json'), [] as Reminder[], parseReminders);
   stats = await readValidatedJson(userFile('pet-stats.json'), defaultStats, parsePersistedStats);
-  aiConfig = await loadAiConfig(app.getPath('userData'));
+  aiConfig = await loadRuntimeAiConfig(app.getPath('userData'));
+  memoryStore = new MemoryStore(userFile('user-memory.json'));
+  await memoryStore.load();
+  skinStore = new SkinStore(app.getPath('userData'));
+  reminderService = new ReminderService(userFile('reminders.json'), {
+    isQuiet: companionQuiet,
+    onDue: fireReminderUi,
+    onUpdated: notifyRemindersUpdated,
+  });
   news = new NewsService({
     load: async () => { try { return JSON.parse(await readFile(userFile('news-cache.json'), 'utf8')); } catch { return null; } },
     save: (data) => atomicWriteJson(userFile('news-cache.json'), data),
@@ -1217,9 +1318,9 @@ async function initialize(): Promise<void> {
     }, changed: notifyTaskListUpdated,
     activity: (phase, name) => {
       if (isQuitting) return;
-      if (phase === 'start' || phase === 'resume') stopWalk();
-      if (companionQuiet()) return;
       const feedback = phase === 'start' ? `开始“${name}”，我会安静陪你。` : phase === 'pause' ? '暂停一下也没关系，准备好了再继续。' : phase === 'resume' ? '好，接着来，我陪你。' : '这一轮辛苦啦，活动一下吧。';
+      if (phase === 'start' || phase === 'resume') windowController.stopWalk();
+      if (companionQuiet()) return;
       sendActivity({ kind: 'notify', stateId: phase === 'start' || phase === 'resume' ? 'idle' : 'happy', durationMs: 1600, feedback });
     },
   });
@@ -1241,7 +1342,7 @@ async function initialize(): Promise<void> {
   createTray();
   applyLoginItem();
   registerClickThroughHotkey();
-  reminders.forEach(scheduleReminder);
+  await reminderService.load();
   const tickCompanion = () => {
     if (companionTickBusy || isQuitting) return;
     companionTickBusy = true;
@@ -1275,10 +1376,12 @@ async function initialize(): Promise<void> {
   powerMonitor.on('resume', () => {
     // 睡眠期间 setTimeout 被暂停：唤醒后重算全部提醒的调度，避免丢失或延迟爆发
     sessionStartedAt = Date.now();
-    reminders.forEach(scheduleReminder);
+    reminderService.rescheduleAll();
     tickCompanion();
-    void logger?.write('info', 'system-resumed', { rescheduledReminders: reminders.length });
+    void logger?.write('info', 'system-resumed', { rescheduledReminders: reminderService.list().length });
   });
+  screen.on('display-metrics-changed', clampPetToWorkArea);
+  screen.on('display-removed', clampPetToWorkArea);
   restartTypingListener();
   startActivityWatcher();
   startDecayLoop();
@@ -1311,7 +1414,7 @@ if (hasSingleInstanceLock) {
     if (!petWindow || petWindow.isDestroyed()) return;
     if (e2eMode) petWindow.showInactive();
     else {
-      petWindow.show();
+      setPetVisibility(true);
       petWindow.focus();
     }
   });
@@ -1328,24 +1431,29 @@ app.on('before-quit', (event) => {
   isQuitting = true;
   interactionReplies.cancel();
   typingListener.stop();
-  globalShortcut.unregisterAll();
+  hotkeyManager.unregisterAll();
   if (activityTimer) clearInterval(activityTimer);
   if (decayTimer) clearInterval(decayTimer);
+  if (greetingTimer) clearTimeout(greetingTimer);
   if (companionTimer) clearInterval(companionTimer);
   if (newsTimer) clearInterval(newsTimer);
   if (updateTimer) clearInterval(updateTimer);
   if (updateStartupTimer) clearTimeout(updateStartupTimer);
   updates?.cancel();
   petBubble.destroy();
-  if (walkTimer) clearTimeout(walkTimer);
-  stopWalk();
+  windowController.dispose();
   if (clickThroughResumeTimer) clearTimeout(clickThroughResumeTimer);
-  for (const timer of reminderTimers.values()) clearTimeout(timer);
-  reminderTimers.clear();
+  reminderService?.clearAllTimers();
   if (quitPersisting || !stats) return;
   event.preventDefault();
   quitPersisting = true;
-  void Promise.all([persistStats(), taskCompanion?.suspend()])
+  const persistTasks: Promise<unknown>[] = [persistStats(), taskCompanion?.suspend()];
+  if (petWindow && !petWindow.isDestroyed() && settings) {
+    const b = petWindow.getBounds();
+    settings.petPosition = { x: b.x, y: b.y };
+    persistTasks.push(atomicWriteJson(userFile('settings.json'), settings));
+  }
+  void Promise.all(persistTasks)
     .catch((error) => logger?.write('error', 'persist-stats-on-quit-failed', { message: error instanceof Error ? error.message : String(error) }))
     .finally(() => app.exit(0));
 });
