@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import type { AppUpdateStatus, ChatMessage, InteractionResult, InteractionSpec, PetAPI, PetStats, Reminder, RuntimeFailureReport, RuntimeReadyReport, Settings, StateActivity, TypingStatus } from './shared/contracts';
+import type { AppUpdateStatus, ChatMessage, ChatStreamEvent, CustomSkinInfo, InteractionResult, InteractionSpec, PetAPI, PetStats, Reminder, RuntimeFailureReport, RuntimeReadyReport, Settings, StateActivity, TypingStatus, UserMemoryItem } from './shared/contracts';
 
 function subscribe<T>(channel: string, listener: (value: T) => void): () => void {
   const wrapped = (_event: Electron.IpcRendererEvent, value: T) => listener(value);
@@ -51,7 +51,7 @@ const api: PetAPI = {
     send: (text) => ipcRenderer.invoke('chat:send', text) as Promise<string>,
     history: () => ipcRenderer.invoke('chat:history') as Promise<ChatMessage[]>,
     clear: () => ipcRenderer.invoke('chat:clear') as Promise<void>,
-    turn: (text) => ipcRenderer.invoke('chat:turn', text),
+    turn: (text, requestId) => ipcRenderer.invoke('chat:turn', text, requestId),
     act: (id) => ipcRenderer.invoke('chat:act', id),
   },
   ai: {
@@ -59,6 +59,18 @@ const api: PetAPI = {
     configuration: () => ipcRenderer.invoke('ai:configuration'),
     configure: (input) => ipcRenderer.invoke('ai:configure', input),
     test: () => ipcRenderer.invoke('ai:test'),
+  },
+  memory: {
+    list: () => ipcRenderer.invoke('memory:list') as Promise<UserMemoryItem[]>,
+    add: (text) => ipcRenderer.invoke('memory:add', text) as Promise<UserMemoryItem[]>,
+    remove: (id) => ipcRenderer.invoke('memory:remove', id) as Promise<UserMemoryItem[]>,
+  },
+  skins: {
+    status: () => ipcRenderer.invoke('skins:status'),
+    assets: () => ipcRenderer.invoke('skins:assets'),
+    importImage: () => ipcRenderer.invoke('skins:import-image'),
+    importFolder: () => ipcRenderer.invoke('skins:import-folder'),
+    clear: () => ipcRenderer.invoke('skins:clear'),
   },
   pomodoro: {
     start: () => ipcRenderer.invoke('pomodoro:start') as Promise<{ phase: string; endsAt: number }>,
@@ -69,6 +81,7 @@ const api: PetAPI = {
     list: () => ipcRenderer.invoke('interactions:list') as Promise<InteractionSpec[]>,
     trigger: (id) => ipcRenderer.invoke('interactions:trigger', id) as Promise<InteractionResult>,
     stats: () => ipcRenderer.invoke('interactions:stats') as Promise<PetStats>,
+    quickFocus: () => ipcRenderer.invoke('interactions:quick-focus') as Promise<string>,
   },
   files: {
     getPathForFile: (file) => webUtils.getPathForFile(file),
@@ -82,6 +95,7 @@ const api: PetAPI = {
     beginResize: () => ipcRenderer.invoke('window:resize-begin') as Promise<void>,
     updateResize: () => ipcRenderer.invoke('window:resize-update') as Promise<void>,
     endResize: () => ipcRenderer.invoke('window:resize-end') as Promise<void>,
+    setIgnoreMouse: (ignore) => ipcRenderer.invoke('window:set-ignore-mouse', ignore) as Promise<void>,
     showContextMenu: () => ipcRenderer.invoke('window:show-context-menu') as Promise<void>,
     showReminder: () => ipcRenderer.invoke('window:show-reminder') as Promise<void>,
     showDashboard: () => ipcRenderer.invoke('window:show-dashboard') as Promise<void>,
@@ -110,6 +124,11 @@ const api: PetAPI = {
     onDisplayName: (listener) => subscribe<string>('display-name', listener),
     onPlaySound: (listener) => subscribe<string>('sound:play', listener),
     onPomodoro: (listener) => subscribe<{ phase: string; endsAt: number }>('pomodoro:status', listener),
+    onSettingsUpdated: (listener) => subscribe<Settings>('settings:updated', listener),
+    onChatStream: (listener) => subscribe<ChatStreamEvent>('chat:stream', listener),
+    onMemoryUpdated: (listener) => subscribe<UserMemoryItem[]>('memory:updated', listener),
+    onSkinUpdated: (listener) => subscribe<CustomSkinInfo>('skins:updated', listener),
+    onDashboardNav: (listener) => subscribe<string>('dashboard:nav', listener),
   },
 };
 
