@@ -24,6 +24,7 @@ html, body {
 }
 
 #pet-motion {
+  position: relative;
   width: 100%;
   height: 100%;
   transform-origin: 50% 95%;
@@ -37,6 +38,113 @@ html, body {
   pointer-events: none;
   -webkit-user-drag: none;
   transform-origin: 50% 95%;
+}
+
+#pet-fx-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 3;
+}
+
+.pet-particle {
+  position: absolute;
+  font-size: clamp(13px, 7vw, 17px);
+  line-height: 1;
+  user-select: none;
+  pointer-events: none;
+  animation: pet-float-up 1.05s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.pet-particle.sleep-z {
+  font-weight: 700;
+  color: #5c6bc0;
+  text-shadow: 0 1px 4px rgba(255, 255, 255, 0.9);
+  animation: pet-sleep-z 1.4s ease-out forwards;
+}
+
+@keyframes pet-float-up {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 6px) scale(0.7);
+  }
+  20% {
+    opacity: 1;
+    transform: translate(-50%, -4px) scale(1.08);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(calc(-50% + var(--fx-drift, 0px)), -36px) scale(0.9);
+  }
+}
+
+@keyframes pet-sleep-z {
+  0% {
+    opacity: 0;
+    transform: translate(0, 4px) scale(0.75);
+  }
+  25% {
+    opacity: 0.95;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(12px, -28px) scale(1.15);
+  }
+}
+
+#quick-actions {
+  position: absolute;
+  bottom: 4px;
+  left: 50%;
+  transform: translate(-50%, 6px);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 999px;
+  background: rgba(255, 253, 249, 0.92);
+  border: 1px solid rgba(232, 217, 202, 0.9);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.14);
+  z-index: 5;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease, transform 150ms ease;
+}
+
+#quick-actions.show {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate(-50%, 0);
+}
+
+#feedback-bubble.show ~ #quick-actions {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+.quick-btn {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 140ms ease, transform 140ms ease;
+}
+
+.quick-btn:hover {
+  background: rgba(255, 138, 128, 0.22);
+  transform: scale(1.12);
+}
+
+.quick-btn:active {
+  transform: scale(0.95);
 }
 
 .breathing {
