@@ -239,12 +239,12 @@ html, body {
   overflow-y: auto;
   padding-right: 8px;
   min-height: 0;
-  scrollbar-width: thin;
-  scrollbar-color: var(--accent, #ffc987) var(--background, #fff7ed);
+  scrollbar-width: none;
 }
 
 .content-scroll::-webkit-scrollbar {
-  width: 8px;
+  width: 0;
+  height: 0;
 }
 
 .content-scroll::-webkit-scrollbar-track {
@@ -447,13 +447,12 @@ button:focus-visible, [role="button"]:focus-visible { outline: 2px solid var(--p
   overflow-x: hidden;
   padding-right: 8px;
   min-height: 0;
-  scrollbar-width: thin;
-  scrollbar-color: var(--accent, #ffc987) var(--background, #fff7ed);
+  scrollbar-width: none;
 }
 
 .content-scroll::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 0;
+  height: 0;
 }
 
 .content-scroll::-webkit-scrollbar-track {
@@ -488,3 +487,18 @@ button:focus-visible, [role="button"]:focus-visible { outline: 2px solid var(--p
 #update-preferences label { display: flex; align-items: center; gap: 7px; font-size: 12px; }
 #update-preferences input { appearance: auto; width: 16px; height: 16px; }
 #update-progress { width: 100%; margin: 8px 0; }
+.section-title-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.enc-badge { font-size: 10px; color: var(--muted); background: var(--background); padding: 2px 8px; border-radius: 8px; }
+.ai-settings select { width: 100%; padding: 6px 8px; border: 1px solid #e4d5c8; border-radius: 8px; background: var(--background); color: var(--text); font-size: 12px; appearance: none; -webkit-appearance: none; }
+.memory-add-row { display: flex; gap: 6px; margin-bottom: 8px; }
+.memory-add-row input { flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid var(--accent); border-radius: 8px; font-size: 12px; outline: none; background: var(--background); color: var(--text); appearance: none; -webkit-appearance: none; }
+.memory-add-row button { flex-shrink: 0; }
+.memory-list { display: flex; flex-direction: column; gap: 4px; }
+.memory-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; background: var(--background); border-radius: 8px; font-size: 12px; color: var(--text); }
+.memory-item span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.memory-item button { border: none; background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; padding: 2px 6px; border-radius: 6px; appearance: none; -webkit-appearance: none; }
+.memory-item button:hover { background: var(--accent); color: var(--text); }
+
+.custom-skin-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.custom-skin-actions .action-btn { font-size: 12px; padding: 6px 10px; }
+#custom-skin-status { margin-top: 6px; font-size: 11px; color: var(--muted); min-height: 16px; }
