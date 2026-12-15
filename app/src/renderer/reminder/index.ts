@@ -70,10 +70,8 @@ cancelBtn.addEventListener('click', async () => {
 });
 
 knowBtn.addEventListener('click', async () => {
-  if (currentDueId) {
-    await window.petAPI?.reminders.remove(currentDueId);
-    currentDueId = '';
-  }
+  // 单次提醒在触发时已自动移除，重复提醒已滚动到下一次；点击"知道了"仅关闭弹窗
+  currentDueId = '';
   await window.petAPI?.window.hideReminder();
 });
 
