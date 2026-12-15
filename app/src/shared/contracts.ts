@@ -1,3 +1,12 @@
+import {
+  isValidSkinId,
+  type CustomSkinAssets,
+  type CustomSkinInfo,
+  type PetSkinId,
+} from './appearance';
+
+export type { CustomSkinAssets, CustomSkinInfo, PetSkinId } from './appearance';
+
 export interface PetSpec {
   schemaVersion: number;
   app: {
@@ -115,13 +124,20 @@ export interface Settings {
   alwaysOnTop: boolean;
   typingReaction: boolean;
   clickThrough: boolean;
+  smartClickThrough?: boolean;
   petScale: number;
+  petPosition?: { x: number; y: number };
   displayName?: string;
   openAtLogin: boolean;
   soundEnabled: boolean;
   sedentaryReminder: boolean;
   pomodoroWorkMin?: number;
   pomodoroBreakMin?: number;
+  skinId?: PetSkinId;
+  quickActions?: boolean;
+  greetingEnabled?: boolean;
+  waterReminder?: boolean;
+  globalHotkeys?: boolean;
 }
 
 export type ReminderRepeat = 'none' | 'daily' | 'weekdays';
@@ -266,6 +282,21 @@ export interface TypingStatus {
   reason: string;
 }
 
+export type AiProviderId = 'zhipu' | 'deepseek' | 'volcengine' | 'siliconflow' | 'openai' | 'custom';
+
+export interface ChatStreamEvent {
+  requestId: string;
+  phase: 'start' | 'delta' | 'done';
+  delta?: string;
+  fullText?: string;
+}
+
+export interface UserMemoryItem {
+  id: string;
+  text: string;
+  createdAt: string;
+}
+
 export interface AppUpdateStatus {
   phase: 'unsupported' | 'idle' | 'checking' | 'current' | 'available' | 'downloading' | 'preparing' | 'ready' | 'installing' | 'error';
   currentVersion: string; latestVersion?: string; notes?: string; message: string; progress?: number; checkedAt?: string;
@@ -299,19 +330,49 @@ export interface PetAPI {
     list: () => Promise<InteractionSpec[]>;
     trigger: (id: string) => Promise<InteractionResult>;
     stats: () => Promise<PetStats>;
+    quickFocus?: () => Promise<string>;
   };
   chat: {
     send: (text: string) => Promise<string>;
     history: () => Promise<ChatMessage[]>;
     clear: () => Promise<void>;
-    turn: (text: string) => Promise<ChatMessage>;
+    turn: (text: string, requestId?: string) => Promise<ChatMessage>;
     act: (id: string) => Promise<ChatMessage>;
   };
   ai: {
     status: () => Promise<boolean>;
-    configuration: () => Promise<{ baseUrl: string; model: string; city: string; configured: boolean }>;
-    configure: (input: { baseUrl: string; model: string; apiKey?: string; city?: string }) => Promise<void>;
+    configuration: () => Promise<{
+      baseUrl: string;
+      model: string;
+      city: string;
+      configured: boolean;
+      provider?: AiProviderId;
+      persona?: string;
+      hasApiKey?: boolean;
+      apiKeyMasked?: string;
+      encryptionAvailable?: boolean;
+    }>;
+    configure: (input: {
+      baseUrl: string;
+      model: string;
+      apiKey?: string;
+      city?: string;
+      provider?: AiProviderId;
+      persona?: string;
+    }) => Promise<void>;
     test: () => Promise<void>;
+  };
+  memory?: {
+    list: () => Promise<UserMemoryItem[]>;
+    add: (text: string) => Promise<UserMemoryItem[]>;
+    remove: (id: string) => Promise<UserMemoryItem[]>;
+  };
+  skins?: {
+    status: () => Promise<CustomSkinInfo>;
+    assets: () => Promise<CustomSkinAssets>;
+    importImage: () => Promise<CustomSkinInfo>;
+    importFolder: () => Promise<CustomSkinInfo>;
+    clear: () => Promise<CustomSkinInfo>;
   };
   taskList: {
     status: () => Promise<TaskListStatus>;
@@ -346,6 +407,7 @@ export interface PetAPI {
     beginResize: () => Promise<void>;
     updateResize: () => Promise<void>;
     endResize: () => Promise<void>;
+    setIgnoreMouse?: (ignore: boolean) => Promise<void>;
     showContextMenu: () => Promise<void>;
     showReminder: () => Promise<void>;
     showDashboard: () => Promise<void>;
@@ -374,6 +436,11 @@ export interface PetAPI {
     onDisplayName: (listener: (name: string) => void) => () => void;
     onPlaySound: (listener: (kind: string) => void) => () => void;
     onPomodoro: (listener: (status: { phase: string; endsAt: number }) => void) => () => void;
+    onSettingsUpdated?: (listener: (settings: Settings) => void) => () => void;
+    onChatStream?: (listener: (event: ChatStreamEvent) => void) => () => void;
+    onMemoryUpdated?: (listener: (items: UserMemoryItem[]) => void) => () => void;
+    onSkinUpdated?: (listener: (info: CustomSkinInfo) => void) => () => void;
+    onDashboardNav?: (listener: (tab: string) => void) => () => void;
   };
 }
 
@@ -409,13 +476,28 @@ export function assertSettingsPatch(value: unknown): asserts value is Partial<Se
     throw new TypeError('Invalid settings patch');
   }
   const obj = value as Record<string, unknown>;
-  const booleanKeys = new Set(['edgeSnap', 'alwaysOnTop', 'typingReaction', 'clickThrough', 'openAtLogin', 'soundEnabled', 'sedentaryReminder']);
-  const allowedKeys = new Set([...booleanKeys, 'petScale', 'displayName', 'pomodoroWorkMin', 'pomodoroBreakMin']);
+  const booleanKeys = new Set([
+    'edgeSnap', 'alwaysOnTop', 'typingReaction', 'clickThrough', 'smartClickThrough',
+    'openAtLogin', 'soundEnabled', 'sedentaryReminder',
+    'quickActions', 'greetingEnabled', 'waterReminder', 'globalHotkeys',
+  ]);
+  const allowedKeys = new Set([
+    ...booleanKeys,
+    'petScale', 'petPosition', 'displayName', 'pomodoroWorkMin', 'pomodoroBreakMin',
+    'skinId',
+  ]);
   for (const [key, item] of Object.entries(obj)) {
     if (!allowedKeys.has(key)) throw new TypeError(`Unknown settings field: ${key}`);
-    if (booleanKeys.has(key) && typeof item !== 'boolean') throw new TypeError(`Invalid settings field: ${key}`);
+    if (booleanKeys.has(key) && item !== undefined && typeof item !== 'boolean') throw new TypeError(`Invalid settings field: ${key}`);
     if (key === 'petScale' && (typeof item !== 'number' || !Number.isFinite(item) || ![0.5, 0.6, 0.8, 1, 1.2, 1.5].includes(item))) {
       throw new TypeError('Invalid settings field: petScale');
+    }
+    if (key === 'petPosition' && item !== undefined) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw new TypeError('Invalid settings field: petPosition');
+      const pos = item as Record<string, unknown>;
+      if (typeof pos.x !== 'number' || !Number.isFinite(pos.x) || typeof pos.y !== 'number' || !Number.isFinite(pos.y)) {
+        throw new TypeError('Invalid settings field: petPosition');
+      }
     }
     if (key === 'displayName' && item !== undefined && (typeof item !== 'string' || item.length > 50)) {
       throw new TypeError('Invalid settings field: displayName');
@@ -425,6 +507,9 @@ export function assertSettingsPatch(value: unknown): asserts value is Partial<Se
     }
     if (key === 'pomodoroBreakMin' && item !== undefined && (typeof item !== 'number' || !Number.isInteger(item) || item < 1 || item > 60)) {
       throw new TypeError('Invalid settings field: pomodoroBreakMin');
+    }
+    if (key === 'skinId' && item !== undefined && !isValidSkinId(item)) {
+      throw new TypeError('Invalid settings field: skinId');
     }
   }
 }
