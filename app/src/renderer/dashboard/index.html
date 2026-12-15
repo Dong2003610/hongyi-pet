@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>桌宠小屋</title>
   <style>
@@ -148,6 +148,15 @@
             <div class="interactions" id="interactions-list"></div>
           </div>
           <div class="settings-group">
+            <div class="section-title">🎨 角色换肤</div>
+            <div class="custom-skin-actions">
+              <button type="button" class="action-btn" id="skin-import-image">🖼️ 单图换肤</button>
+              <button type="button" class="action-btn" id="skin-import-folder">📂 动作包</button>
+              <button type="button" class="action-btn" id="skin-clear" hidden>↩ 恢复默认</button>
+            </div>
+            <p class="task-hint" id="custom-skin-status"></p>
+          </div>
+          <div class="settings-group">
             <div class="section-title">专注</div>
             <div hidden class="pomodoro-bar" id="pomodoro-bar">
               <span id="pomodoro-status">未开始</span>
@@ -219,11 +228,15 @@
           </div>
         </div>
 
-        <div class="tab-panel" id="panel-settings"><button type="button" class="back-button" data-open-nav="chat">← 回到对话</button><div class="settings-group ai-settings"><div class="section-title">AI 聊天</div><form id="ai-config-form"><label>服务地址<input id="ai-base-url" type="url" required></label><label>模型<input id="ai-model" required maxlength="150"></label><label>API Key<input id="ai-api-key" type="password" autocomplete="off" placeholder="已配置时留空沿用" maxlength="2000"></label><label>天气城市<input id="ai-city" maxlength="50"></label><div class="task-tool-buttons"><button type="submit">保存</button><button id="ai-test" type="button">测试连接</button></div><p id="ai-config-message" role="status"></p></form></div><div id="companion-settings"></div><div class="settings-group"><div class="section-title">新闻简报</div><p class="task-hint">财经、科技、AI、国际政策。默认不主动推送，查询时获取；开启后需保持桌宠运行，专注与免打扰期间延后。</p><form id="news-settings"><label><input id="news-enabled" type="checkbox">每日推送新闻</label><label>北京时间<input id="news-time" type="time" value="09:00" required></label><button type="submit" class="action-btn">保存新闻设置</button><p id="news-status" class="task-hint" role="status"></p></form></div>
+        <div class="tab-panel" id="panel-settings"><button type="button" class="back-button" data-open-nav="chat">← 回到对话</button><div class="settings-group ai-settings"><div class="section-title-row"><div class="section-title">AI 聊天</div><span class="enc-badge" id="ai-enc-badge">🔒 安全存储</span></div><form id="ai-config-form"><label>服务商预设<select id="ai-provider"><option value="zhipu">智谱 GLM（glm-4-flash 免费）</option><option value="deepseek">DeepSeek</option><option value="volcengine">火山引擎（豆包）</option><option value="siliconflow">硅基流动 SiliconFlow</option><option value="openai">OpenAI</option><option value="custom">自定义兼容接口</option></select></label><label>服务地址<input id="ai-base-url" type="url" required></label><label>模型<input id="ai-model" required maxlength="150"></label><label>API Key<input id="ai-api-key" type="password" autocomplete="off" placeholder="已配置时留空沿用" maxlength="2000"></label><label>天气城市<input id="ai-city" maxlength="50"></label><label>性格/人设补充（可选）<input id="ai-persona" maxlength="240" placeholder="例如：叫我小明，平时喜欢用颜文字"></label><div class="task-tool-buttons"><button type="submit">保存</button><button id="ai-test" type="button">测试连接</button></div><p id="ai-config-message" role="status"></p></form></div><div class="settings-group"><div class="section-title">📝 小红记住的事</div><div class="memory-add-row"><input id="memory-input" type="text" placeholder="例如：我对花生过敏 / 我叫小明" maxlength="120"><button id="memory-add-btn" class="action-btn" type="button">记住</button></div><div class="memory-list" id="memory-list"></div></div><div id="companion-settings"></div><div class="settings-group"><div class="section-title">新闻简报</div><p class="task-hint">财经、科技、AI、国际政策。默认不主动推送，查询时获取；开启后需保持桌宠运行，专注与免打扰期间延后。</p><form id="news-settings"><label><input id="news-enabled" type="checkbox">每日推送新闻</label><label>北京时间<input id="news-time" type="time" value="09:00" required></label><button type="submit" class="action-btn">保存新闻设置</button><p id="news-status" class="task-hint" role="status"></p></form></div>
           <div class="settings-group">
             <div class="setting-item">
               <div><div class="setting-label">置顶显示</div><div class="setting-desc">桌宠窗口始终在最前面</div></div>
               <div class="toggle active" id="toggle-always-on-top"></div>
+            </div>
+            <div class="setting-item">
+              <div><div class="setting-label">透明区域自动穿透</div><div class="setting-desc">鼠标移到空白背景时自动穿透给桌面</div></div>
+              <div class="toggle active" id="toggle-smart-click-through"></div>
             </div>
             <div class="setting-item">
               <div><div class="setting-label">鼠标穿透</div><div class="setting-desc">点击穿透到后面的窗口（Alt+Z 临时取消）</div></div>
@@ -240,6 +253,22 @@
             <div class="setting-item">
               <div><div class="setting-label">久坐提醒</div><div class="setting-desc">超过 45 分钟提醒起身</div></div>
               <div class="toggle active" id="toggle-sedentary"></div>
+            </div>
+            <div class="setting-item">
+              <div><div class="setting-label">喝水提醒</div><div class="setting-desc">电脑前活跃满 60 分钟温柔提醒喝水</div></div>
+              <div class="toggle active" id="toggle-water"></div>
+            </div>
+            <div class="setting-item">
+              <div><div class="setting-label">时段问候</div><div class="setting-desc">早中晚打开桌面时轻声打招呼</div></div>
+              <div class="toggle active" id="toggle-greeting"></div>
+            </div>
+            <div class="setting-item">
+              <div><div class="setting-label">悬停快捷栏</div><div class="setting-desc">鼠标停在桌宠身上时浮出摸头/投喂/轻聊/专注</div></div>
+              <div class="toggle active" id="toggle-quick-actions"></div>
+            </div>
+            <div class="setting-item">
+              <div><div class="setting-label">全局快捷键</div><div class="setting-desc">Alt+Shift+C 轻聊 · H 显隐 · D 小屋 · Alt+Z 穿透</div></div>
+              <div class="toggle active" id="toggle-global-hotkeys"></div>
             </div>
             <div class="setting-item">
               <div><div class="setting-label">桌宠大小</div><div class="setting-desc">调整桌宠显示大小</div></div>
