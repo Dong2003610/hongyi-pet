@@ -1,3 +1,4 @@
+import { isValidSkinId } from '../shared/appearance';
 import type { ChatMessage, Reminder, ReminderRepeat, Settings } from '../shared/contracts';
 
 export interface PersistedStats {
@@ -41,7 +42,12 @@ function optionalInt(obj: Record<string, unknown>, key: string, min: number, max
 
 export function parseSettings(value: unknown): Settings {
   const obj = record(value, 'settings');
-  const expected = new Set(['edgeSnap', 'alwaysOnTop', 'typingReaction', 'clickThrough', 'petScale', 'displayName', 'openAtLogin', 'soundEnabled', 'sedentaryReminder', 'pomodoroWorkMin', 'pomodoroBreakMin']);
+  const expected = new Set([
+    'edgeSnap', 'alwaysOnTop', 'typingReaction', 'clickThrough', 'smartClickThrough',
+    'petScale', 'petPosition', 'displayName', 'openAtLogin', 'soundEnabled',
+    'sedentaryReminder', 'pomodoroWorkMin', 'pomodoroBreakMin',
+    'skinId', 'quickActions', 'greetingEnabled', 'waterReminder', 'globalHotkeys',
+  ]);
   for (const key of Object.keys(obj)) if (!expected.has(key)) throw new TypeError(`Unknown settings field: ${key}`);
   for (const key of ['edgeSnap', 'alwaysOnTop', 'typingReaction', 'clickThrough'] as const) {
     if (typeof obj[key] !== 'boolean') throw new TypeError(`Invalid settings field: ${key}`);
@@ -62,6 +68,24 @@ export function parseSettings(value: unknown): Settings {
     soundEnabled: optionalBool(obj, 'soundEnabled', true),
     sedentaryReminder: optionalBool(obj, 'sedentaryReminder', true),
   };
+  const optionalBooleans = ['smartClickThrough', 'quickActions', 'greetingEnabled', 'waterReminder', 'globalHotkeys'] as const;
+  for (const key of optionalBooleans) {
+    if (obj[key] !== undefined) {
+      if (typeof obj[key] !== 'boolean') throw new TypeError(`Invalid settings field: ${key}`);
+      result[key] = obj[key] as boolean;
+    }
+  }
+  if (obj.skinId !== undefined) {
+    if (!isValidSkinId(obj.skinId)) throw new TypeError('Invalid settings field: skinId');
+    result.skinId = obj.skinId;
+  }
+  if (obj.petPosition !== undefined) {
+    const pos = record(obj.petPosition, 'petPosition');
+    if (typeof pos.x !== 'number' || !Number.isFinite(pos.x) || typeof pos.y !== 'number' || !Number.isFinite(pos.y)) {
+      throw new TypeError('Invalid settings field: petPosition');
+    }
+    result.petPosition = { x: Math.round(pos.x), y: Math.round(pos.y) };
+  }
   if (displayName !== undefined) result.displayName = displayName;
   const pomodoroWorkMin = optionalInt(obj, 'pomodoroWorkMin', 5, 180);
   if (pomodoroWorkMin !== undefined) result.pomodoroWorkMin = pomodoroWorkMin;
