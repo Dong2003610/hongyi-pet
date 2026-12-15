@@ -159,9 +159,9 @@
     "reminders": true,
     "interactions": true,
     "relationship": true,
-    "filePocket": false,
+    "filePocket": true,
     "dashboard": true,
-    "typingReaction": false,
+    "typingReaction": true,
     "autonomousMovement": true
   },
   "states": [
@@ -216,7 +216,8 @@
     {
       "id": "happy",
       "triggers": [
-        "pointer:tap"
+        "pointer:tap",
+        "file:drop-success"
       ],
       "frames": [
         "happy-01.png",
@@ -241,7 +242,8 @@
       "id": "notify",
       "triggers": [
         "reminder:due",
-        "interaction:chat"
+        "interaction:chat",
+        "file:drop-fail"
       ],
       "frames": [
         "notify-01.png",
@@ -265,7 +267,9 @@
     {
       "id": "peek",
       "triggers": [
-        "window:edge-snap"
+        "window:edge-snap",
+        "typing:activity",
+        "file:drop"
       ],
       "frames": [
         "peek-01.png",
