@@ -1,0 +1,29 @@
+{
+  "id": "release-1.1.12",
+  "description": "Advance portable updater release from 1.1.11 to 1.1.12",
+  "templateContractVersion": 5,
+  "specSchemaVersion": 5,
+  "files": [
+    {
+      "file": "package.json",
+      "from": "def592cb7d4d6a92e0aa1d349e09107c5c62358fa88fec63a0b1b655d1f93239",
+      "to": "ed8c0276d80e7d5938f665f7ab4c9203a558dd028bd93e61ef616651f0218f68"
+    },
+    {
+      "file": "package-lock.json",
+      "from": "b5f042e5a8c9538bc450c6a53638927c0164246c43a69ec6a70e174c391c0ee6",
+      "to": "3fa0fa61785b6332efe89e3be9510a8fab12b9a34d197f505c4f97aa98a4bad2"
+    },
+    {
+      "file": "pet-spec.json",
+      "from": "e53e3e510f48f069fd397e1c9fb90eec8bbf59215c0419f5bccd655dff803780",
+      "to": "7daaa1ca5e4c3490a3644f03a7c681fe653946bb335b40bfedc44defcd88d8ee"
+    }
+  ],
+  "validation": [
+    "preflight.mjs",
+    "TypeScript noEmit",
+    "unit and updater helper tests",
+    "prepare-update-release.mjs validates build version and checksum"
+  ]
+}
