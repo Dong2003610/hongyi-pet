@@ -17,6 +17,7 @@ import { getPublicAiConfiguration, loadRuntimeAiConfig, saveAiConfiguration, typ
 import { MemoryStore } from './main/memory-store';
 import { ReminderService } from './main/reminder-service';
 import { SkinStore } from './main/skin-store';
+import { resolveFilePocketPath, validateFilePocketDir } from './main/file-pocket';
 import { ProactiveCompanion } from './main/proactive-companion';
 import { HotkeyManager } from './main/hotkey-manager';
 import { PetWindowController } from './main/window-controller';
@@ -193,7 +194,20 @@ function notifyTaskListUpdated(): void {
 }
 
 function userFile(name: string): string { return path.join(app.getPath('userData'), name); }
-function filePocket(): string { return path.join(app.getPath('documents'), spec.app.name); }
+function forbiddenPocketDirs(): string[] {
+  return [
+    path.dirname(process.execPath),
+    app.getPath('userData'),
+    app.getPath('home'),
+    app.getPath('desktop'),
+    app.getPath('documents'),
+    app.getPath('downloads'),
+  ];
+}
+function pocketInfo() {
+  return resolveFilePocketPath(settings?.filePocketDir, app.getPath('documents'), spec.app.name, forbiddenPocketDirs());
+}
+function filePocket(): string { return pocketInfo().path; }
 function stateForTrigger(trigger: string) { return spec.states.find((state) => state.triggers.includes(trigger)); }
 function effectiveDisplayName(): string { return settings.displayName || spec.character.displayName; }
 
@@ -1210,6 +1224,27 @@ function registerIpc(): void {
     return result;
   });
   ipcMain.handle('files:open-pocket', async (event) => { assertSender(event, ['pet', 'dashboard']); await openPocket(); });
+  ipcMain.handle('files:pocket-info', (event) => { assertSender(event, ['dashboard']); return pocketInfo(); });
+  ipcMain.handle('files:choose-pocket', async (event) => {
+    assertSender(event, ['dashboard']);
+    const result = await dialog.showOpenDialog(dashboardWindow ?? petWindow!, {
+      title: '选择文件口袋存放文件夹',
+      defaultPath: filePocket(),
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (result.canceled || !result.filePaths[0]) return pocketInfo();
+    const valid = validateFilePocketDir(result.filePaths[0], forbiddenPocketDirs());
+    await mkdir(valid, { recursive: true });
+    await saveSettings(parseSettings({ ...settings, filePocketDir: valid }));
+    return pocketInfo();
+  });
+  ipcMain.handle('files:reset-pocket', async (event) => {
+    assertSender(event, ['dashboard']);
+    const next = { ...settings };
+    delete next.filePocketDir;
+    await saveSettings(parseSettings(next));
+    return pocketInfo();
+  });
   ipcMain.handle('window:drag-begin', (event) => {
     const role = assertSender(event, ['pet', 'dashboard']);
     windowController.beginDrag(role, spec.features.drag);
