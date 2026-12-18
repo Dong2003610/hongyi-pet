@@ -502,3 +502,9 @@ button:focus-visible, [role="button"]:focus-visible { outline: 2px solid var(--p
 .custom-skin-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .custom-skin-actions .action-btn { font-size: 12px; padding: 6px 10px; }
 #custom-skin-status { margin-top: 6px; font-size: 11px; color: var(--muted); min-height: 16px; }
+.setting-item-pocket { align-items: flex-start; gap: 10px; }
+.pocket-meta { flex: 1; min-width: 0; }
+#pocket-path-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#pocket-status { color: var(--primary); margin-top: 3px; }
+.pocket-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; flex-shrink: 0; }
+.pocket-actions .action-btn { padding: 6px 10px; font-size: 12px; }
