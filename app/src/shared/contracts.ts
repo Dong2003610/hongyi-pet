@@ -138,6 +138,13 @@ export interface Settings {
   greetingEnabled?: boolean;
   waterReminder?: boolean;
   globalHotkeys?: boolean;
+  filePocketDir?: string;
+}
+
+export interface FilePocketInfo {
+  path: string;
+  defaultPath: string;
+  isCustom: boolean;
 }
 
 export type ReminderRepeat = 'none' | 'daily' | 'weekdays';
@@ -399,6 +406,9 @@ export interface PetAPI {
     getPathForFile: (file: File) => string;
     put: (paths: string[]) => Promise<{ copied: string[]; failed: Array<{ source: string; reason: string }> }>;
     openPocket: () => Promise<void>;
+    pocketInfo?: () => Promise<FilePocketInfo>;
+    choosePocket?: () => Promise<FilePocketInfo>;
+    resetPocket?: () => Promise<FilePocketInfo>;
   };
   window: {
     beginDrag: () => Promise<void>;
@@ -484,7 +494,7 @@ export function assertSettingsPatch(value: unknown): asserts value is Partial<Se
   const allowedKeys = new Set([
     ...booleanKeys,
     'petScale', 'petPosition', 'displayName', 'pomodoroWorkMin', 'pomodoroBreakMin',
-    'skinId',
+    'skinId', 'filePocketDir',
   ]);
   for (const [key, item] of Object.entries(obj)) {
     if (!allowedKeys.has(key)) throw new TypeError(`Unknown settings field: ${key}`);
@@ -510,6 +520,9 @@ export function assertSettingsPatch(value: unknown): asserts value is Partial<Se
     }
     if (key === 'skinId' && item !== undefined && !isValidSkinId(item)) {
       throw new TypeError('Invalid settings field: skinId');
+    }
+    if (key === 'filePocketDir' && item !== undefined && (typeof item !== 'string' || item.length > 500)) {
+      throw new TypeError('Invalid settings field: filePocketDir');
     }
   }
 }
