@@ -1,5 +1,5 @@
 import spec from '../../../pet-spec.json';
-import type { AiProviderId, ChatMessage, ChatStreamEvent, CustomSkinInfo, PetSpec, PetStats, Settings, Reminder, ReminderRepeat, UserMemoryItem } from '../../shared/contracts';
+import type { AiProviderId, ChatMessage, ChatStreamEvent, CustomSkinInfo, FilePocketInfo, PetSpec, PetStats, Settings, Reminder, ReminderRepeat, UserMemoryItem } from '../../shared/contracts';
 import './index.css';
 import { setupUpdates } from './updates';
 import { setupTaskList } from './task-list';
@@ -67,6 +67,10 @@ const pomodoroBreakInput = document.getElementById('pomodoro-break-min') as HTML
 const aiHintEl = document.getElementById('ai-hint') as HTMLSpanElement;
 const chatClearBtn = document.getElementById('chat-clear') as HTMLButtonElement;
 const openPocketBtn = document.getElementById('open-pocket-btn') as HTMLButtonElement;
+const choosePocketBtn = document.getElementById('choose-pocket-btn') as HTMLButtonElement | null;
+const resetPocketBtn = document.getElementById('reset-pocket-btn') as HTMLButtonElement | null;
+const pocketPathDescEl = document.getElementById('pocket-path-desc') as HTMLDivElement | null;
+const pocketStatusEl = document.getElementById('pocket-status') as HTMLDivElement | null;
 const memoryInput = document.getElementById('memory-input') as HTMLInputElement | null;
 const memoryAddBtn = document.getElementById('memory-add-btn') as HTMLButtonElement | null;
 const memoryListEl = document.getElementById('memory-list') as HTMLDivElement | null;
@@ -488,6 +492,7 @@ skinImportImageBtn?.addEventListener('click', async () => {
     const info = await window.petAPI.skins.importImage();
     updateCustomSkinStatus(info);
     await loadSettings();
+  await loadPocketInfo();
   } catch (error) {
     if (customSkinStatusEl) customSkinStatusEl.textContent = error instanceof Error ? error.message : '导入失败，请换一张 PNG/WebP 图片重试。';
   } finally {
@@ -502,6 +507,7 @@ skinImportFolderBtn?.addEventListener('click', async () => {
     const info = await window.petAPI.skins.importFolder();
     updateCustomSkinStatus(info);
     await loadSettings();
+  await loadPocketInfo();
   } catch (error) {
     if (customSkinStatusEl) customSkinStatusEl.textContent = error instanceof Error ? error.message : '未匹配到有效动作图，请检查文件名。';
   } finally {
@@ -514,6 +520,7 @@ skinClearBtn?.addEventListener('click', async () => {
   const info = await window.petAPI.skins.clear();
   updateCustomSkinStatus(info);
   await loadSettings();
+  await loadPocketInfo();
 });
 
 window.petAPI?.events.onSkinUpdated?.(updateCustomSkinStatus);
@@ -545,7 +552,10 @@ async function loadSettings(): Promise<void> {
   const s = await window.petAPI?.settings.get();
   if (s) applySettingsToUi(s);
 }
-window.petAPI?.events.onSettingsUpdated?.(applySettingsToUi);
+window.petAPI?.events.onSettingsUpdated?.((s) => {
+  applySettingsToUi(s);
+  void loadPocketInfo();
+});
 
 function setToggle(el: HTMLDivElement, active: boolean): void {
   el.classList.toggle('active', active);
@@ -590,7 +600,45 @@ sizeSelector.addEventListener('click', async (e) => {
 });
 
 // ── File pocket ──
+function applyPocketInfo(info: FilePocketInfo): void {
+  if (pocketPathDescEl) {
+    pocketPathDescEl.textContent = `当前位置：${info.path}`;
+    pocketPathDescEl.title = info.path;
+  }
+  if (resetPocketBtn) resetPocketBtn.hidden = !info.isCustom;
+}
+async function loadPocketInfo(): Promise<void> {
+  const info = await window.petAPI?.files.pocketInfo?.().catch(() => undefined);
+  if (info) applyPocketInfo(info);
+}
+function showPocketNotice(text: string): void {
+  if (!pocketStatusEl) return;
+  pocketStatusEl.textContent = text;
+  pocketStatusEl.hidden = !text;
+}
 openPocketBtn.addEventListener('click', async () => { await window.petAPI?.files.openPocket(); });
+choosePocketBtn?.addEventListener('click', async () => {
+  choosePocketBtn.disabled = true;
+  showPocketNotice('');
+  try {
+    const info = await window.petAPI?.files.choosePocket?.();
+    if (info) applyPocketInfo(info);
+  } catch (error) {
+    showPocketNotice(error instanceof Error ? error.message : '更换失败，请选择有效专用子文件夹。');
+  } finally {
+    choosePocketBtn.disabled = false;
+  }
+});
+resetPocketBtn?.addEventListener('click', async () => {
+  resetPocketBtn.disabled = true;
+  showPocketNotice('');
+  try {
+    const info = await window.petAPI?.files.resetPocket?.();
+    if (info) applyPocketInfo(info);
+  } finally {
+    resetPocketBtn.disabled = false;
+  }
+});
 
 // ── Close ──
 closeBtn.addEventListener('click', async () => { await window.petAPI?.window.hideDashboard(); });
@@ -775,6 +823,7 @@ async function init(): Promise<void> {
   if (skinStatus) updateCustomSkinStatus(skinStatus);
   else updateCustomSkinStatus({ hasCustom: false, frameCount: 0 });
   await loadSettings();
+  await loadPocketInfo();
   await loadStats();
   await loadReminders();
   const memories = await window.petAPI?.memory?.list();
