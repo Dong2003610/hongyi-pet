@@ -87,6 +87,9 @@ const api: PetAPI = {
     getPathForFile: (file) => webUtils.getPathForFile(file),
     put: (paths) => ipcRenderer.invoke('files:put', paths),
     openPocket: () => ipcRenderer.invoke('files:open-pocket') as Promise<void>,
+    pocketInfo: () => ipcRenderer.invoke('files:pocket-info'),
+    choosePocket: () => ipcRenderer.invoke('files:choose-pocket'),
+    resetPocket: () => ipcRenderer.invoke('files:reset-pocket'),
   },
   window: {
     beginDrag: () => ipcRenderer.invoke('window:drag-begin') as Promise<void>,
