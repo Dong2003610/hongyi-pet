@@ -281,9 +281,17 @@
                 <button class="size-btn" data-scale="1.5">巨大</button>
               </div>
             </div>
-            <div class="setting-item">
-              <div><div class="setting-label">文件口袋</div><div class="setting-desc">拖文件到桌宠身上收藏</div></div>
-              <button class="action-btn" id="open-pocket-btn">打开口袋</button>
+            <div class="setting-item setting-item-pocket">
+              <div class="pocket-meta">
+                <div class="setting-label">文件口袋</div>
+                <div class="setting-desc" id="pocket-path-desc">拖文件到桌宠身上收藏</div>
+                <div class="setting-desc" id="pocket-status" hidden></div>
+              </div>
+              <div class="pocket-actions">
+                <button type="button" class="action-btn" id="open-pocket-btn">打开口袋</button>
+                <button type="button" class="action-btn" id="choose-pocket-btn">更换位置</button>
+                <button type="button" class="action-btn" id="reset-pocket-btn" hidden>恢复默认</button>
+              </div>
             </div>
           </div>
         </div>
