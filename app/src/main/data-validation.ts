@@ -46,7 +46,7 @@ export function parseSettings(value: unknown): Settings {
     'edgeSnap', 'alwaysOnTop', 'typingReaction', 'clickThrough', 'smartClickThrough',
     'petScale', 'petPosition', 'displayName', 'openAtLogin', 'soundEnabled',
     'sedentaryReminder', 'pomodoroWorkMin', 'pomodoroBreakMin',
-    'skinId', 'quickActions', 'greetingEnabled', 'waterReminder', 'globalHotkeys',
+    'skinId', 'filePocketDir', 'quickActions', 'greetingEnabled', 'waterReminder', 'globalHotkeys',
   ]);
   for (const key of Object.keys(obj)) if (!expected.has(key)) throw new TypeError(`Unknown settings field: ${key}`);
   for (const key of ['edgeSnap', 'alwaysOnTop', 'typingReaction', 'clickThrough'] as const) {
@@ -78,6 +78,13 @@ export function parseSettings(value: unknown): Settings {
   if (obj.skinId !== undefined) {
     if (!isValidSkinId(obj.skinId)) throw new TypeError('Invalid settings field: skinId');
     result.skinId = obj.skinId;
+  }
+  if (obj.filePocketDir !== undefined) {
+    if (typeof obj.filePocketDir !== 'string' || obj.filePocketDir.length > 500) {
+      throw new TypeError('Invalid settings field: filePocketDir');
+    }
+    const trimmed = obj.filePocketDir.trim();
+    if (trimmed) result.filePocketDir = trimmed;
   }
   if (obj.petPosition !== undefined) {
     const pos = record(obj.petPosition, 'petPosition');
